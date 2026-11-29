@@ -86,6 +86,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from misalignment.epoch_order import ORDER_RNG, EpochOrderSampler, epoch_order
 from misalignment.augmentation import (
+    CLIP_DATASETS,
     IMAGENET_DATASETS,
     build_augmentation,
     describe_augmentation,
@@ -106,7 +107,7 @@ from py_src.ml_setup import get_ml_setup_from_config
 from py_src.ml_setup.grokking import arithmetic_addition_grokking, build_grokking_model
 from py_src.ml_setup_dataset import ArithmeticDataset, DatasetSetup, DatasetType
 from py_src.model_opti_save_load import load_model_state_file, save_model_state
-from py_src.util import set_seed, setup_logging
+from py_src.util import re_initialize_model, set_seed, setup_logging
 from py_src import distributed
 from py_src.precision import inference_autocast, inference_dtype
 from py_src.ml_setup.vit import VIT_LEGACY_PRESET
@@ -138,6 +139,8 @@ class DatasetBundle:
     # None means the training partitions are already deterministic.
     flatness_partition_a: Dataset | None = None
     flatness_partition_b: Dataset | None = None
+    # DataLoader collate function (Flickr30k: tokenizes the five captions).
+    collate_fn: Any = None
 
 
 @dataclass
@@ -166,6 +169,7 @@ def _default_model_type(dataset_name: str) -> str:
         "noise_cifar10": "resnet18_bn",
         "imagenet1k": "resnet18_bn",
         "imagenet21k_p": "vit_b_32",
+        "flickr30k": "nanoclip_default",
         "modular": "transformer_for_grokking",
     }[dataset_name]
 
@@ -401,6 +405,72 @@ def _load_image_bundle(args, dataset_name: str, model_type: str, augmentation: i
     )
 
 
+class _CaptionedImages(Dataset):
+    """Flickr30k images with all their captions under one fixed transform."""
+
+    def __init__(self, base: Dataset, transform) -> None:
+        self.base = base
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.base)
+
+    def __getitem__(self, index: int):
+        image, captions = self.base[index]
+        return self.transform(image), captions
+
+
+def _load_clip_bundle(args, dataset_name: str, model_type: str, augmentation: int) -> DatasetBundle:
+    """Image-text contrastive data: Flickr30k for NanoCLIP.
+
+    The 80/20 train/val split of the loader is merged and re-split into two
+    halves, like the image datasets. Every training and evaluation batch uses
+    all five captions of each image (see ``_clip_loss_and_accuracy``).
+    """
+    if augmentation != 0:
+        raise ValueError(f"{dataset_name} supports only --augmentation none/0")
+    factory_preset = getattr(args, "model_preset", None) or 0
+    if model_type != "nanoclip_default":
+        raise ValueError(f"{dataset_name} supports only --model_type nanoclip_default, got {model_type!r}")
+    from py_src.ml_setup.nanoclip import nanoclip_flickr30k_default
+
+    # Like every other misalignment run, train from a random initialization
+    # unless --clip_pretrained is given. The initialization matches
+    # generate_high_accuracy_model.py (reset_parameters() on every module),
+    # applied to encoders built without pretrained weights, so the DINOv2
+    # cls_token/pos_embed that reset_parameters() does not reach are random too.
+    pretrained = bool(getattr(args, "clip_pretrained", False))
+    ml_setup = nanoclip_flickr30k_default(pretrained=pretrained)
+    if pretrained:
+        logger.info("NanoCLIP encoders: pretrained DINOv2-S/14 + MiniLM-L6")
+    else:
+        initializer = ml_setup.reinitialize_model_fn or re_initialize_model
+        initializer(ml_setup.model)
+        logger.info("NanoCLIP encoders: random initialization via %s", initializer.__name__)
+    # Drop the loader's own (augmented train / resized val) transforms; both
+    # halves get the deterministic transform below.
+    ml_setup.training_data.img_transform = None
+    ml_setup.testing_data.img_transform = None
+    source = ConcatDataset([ml_setup.training_data, ml_setup.testing_data])
+    combined = _CaptionedImages(source, build_augmentation(ml_setup, dataset_name, 0))
+    partition_a, partition_b, permutation, excluded = _split_dataset(
+        combined, seed=args.split_seed, odd_size_policy=args.odd_size_policy,
+    )
+    return DatasetBundle(
+        partition_a=partition_a,
+        partition_b=partition_b,
+        ml_setup=ml_setup,
+        dataset_name=dataset_name,
+        dataset_type_name=dataset_name,
+        source_examples=len(combined),
+        permutation=permutation,
+        excluded_indices=excluded,
+        modular=False,
+        model_preset=factory_preset,
+        collate_fn=ml_setup.default_collate_fn,
+    )
+
+
 def load_dataset_bundle(args) -> DatasetBundle:
     dataset_name = _normalize_dataset_name(args.dataset)
     model_type = args.model_type or _default_model_type(dataset_name)
@@ -409,6 +479,8 @@ def load_dataset_bundle(args) -> DatasetBundle:
         if augmentation != 0:
             raise ValueError("modular datasets support only --augmentation none/0")
         return _load_modular_bundle(args, model_type)
+    if dataset_name in CLIP_DATASETS:
+        return _load_clip_bundle(args, dataset_name, model_type, augmentation)
     if dataset_name not in {"mnist", "cifar10", "cifar100", "noise_cifar10", *IMAGENET_DATASETS}:
         raise ValueError(f"unsupported dataset {dataset_name!r}")
     return _load_image_bundle(args, dataset_name, model_type, augmentation)
@@ -420,6 +492,29 @@ def _move_batch(batch: Any, device: torch.device) -> Any:
     if isinstance(batch, (tuple, list)):
         return tuple(value.to(device, non_blocking=True) if torch.is_tensor(value) else value for value in batch)
     raise TypeError(f"unsupported batch type: {type(batch).__name__}")
+
+
+def _clip_loss_and_accuracy(model: nn.Module, batch: Any, criterion: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    """NanoCLIP symmetric contrastive loss and in-batch text-to-image accuracy.
+
+    The loss is the preset ``ContrastiveLoss`` averaged over the five
+    captions, exactly as ``NanoCLIP.training_step``. Accuracy is the fraction
+    of captions whose most similar image within the batch is their own,
+    averaged over all captions (the preset loss reports only the last one).
+    It depends on the batch size, so compare halves at one evaluation batch
+    size; full-partition retrieval recall is measured separately.
+    """
+    images, captions, masks = batch
+    if captions.dim() == 2:
+        captions, masks = captions.unsqueeze(1), masks.unsqueeze(1)
+    count, caption_count, length = captions.shape
+    image_embedding, text_embedding = model(images, captions.reshape(-1, length), masks.reshape(-1, length))
+    text_embedding = text_embedding.reshape(count, caption_count, -1)
+    loss, _ = criterion(image_embedding, text_embedding if caption_count > 1 else text_embedding[:, 0])
+    similarity = torch.einsum("id,tcd->cti", image_embedding, text_embedding)  # (caption, text, image)
+    labels = torch.arange(count, device=similarity.device)
+    accuracy = (similarity.argmax(dim=-1) == labels).float().mean()
+    return loss, accuracy
 
 
 def _loss_and_accuracy(
@@ -444,6 +539,9 @@ def _loss_and_accuracy(
         accuracy = (logits.argmax(dim=-2) == target).all(dim=-1).float().mean()
         return loss, accuracy
 
+    # Matched by name: importing NanoCLIP's loss pulls in faiss and lightning.
+    if type(criterion).__name__ == "ContrastiveLoss":
+        return _clip_loss_and_accuracy(model, batch, criterion)
     inputs, target = batch[0], batch[1]
     output = model(inputs)
     logits = output[0] if isinstance(output, (tuple, list)) else output
@@ -1658,6 +1756,7 @@ def _build_loader(
     is_train: bool = True,
     distributed_loader: bool = True,
     shuffle: bool = False,
+    collate_fn: Callable | None = None,
 ) -> DataLoader | DaliImageNetLoader:
     if prefetch_factor <= 0:
         raise ValueError("prefetch_factor must be positive")
@@ -1692,6 +1791,7 @@ def _build_loader(
         sampler=sampler,
         generator=generator,
         num_workers=num_workers,
+        collate_fn=collate_fn,
         pin_memory=device.type == "cuda",
         persistent_workers=num_workers > 0,
         # This is batches prefetched per worker, not a fraction of the data.
@@ -1787,7 +1887,7 @@ def parse_args() -> argparse.Namespace:
         "--dataset_type",
         dest="dataset",
         type=_normalize_dataset_name,
-        choices=["mnist", "cifar10", "cifar100", "noise_cifar10", "imagenet1k", "imagenet21k_p", "modular"],
+        choices=["mnist", "cifar10", "cifar100", "noise_cifar10", "imagenet1k", "imagenet21k_p", "flickr30k", "modular"],
         required=True,
     )
     parser.add_argument("--dataset_path", default=None, help="modular dataset folder containing train.txt/val.txt")
@@ -1865,6 +1965,9 @@ def parse_args() -> argparse.Namespace:
                              "bf16 uses native CUDA support and falls back to fp32 elsewhere")
     parser.add_argument("--eval_num_workers", type=int, default=None,
                         help="decoder/loader workers for epoch evaluation; defaults to --num_workers")
+    parser.add_argument("--clip_pretrained", action="store_true",
+                        help="flickr30k/NanoCLIP only: start from the pretrained DINOv2-S/14 and MiniLM-L6 "
+                             "encoders instead of a random initialization (default: random)")
     parser.add_argument("--eval_last_10_percent", "--eval-last-10-percent", action="store_true",
                         help="only run epoch-end train/val evaluation in the final ceil(epochs/10) epochs; "
                              "symmetric-objective baseline evaluations required for updates are retained")
@@ -2515,12 +2618,12 @@ def main() -> None:
     loader_a = _build_loader(
         bundle.partition_a, batch_size, device=device, num_workers=args.num_workers,
         seed=args.random_seed + 101, prefetch_factor=args.prefetch_factor,
-        loader_backend=loader_backend, augmentation_config=augmentation_config, shuffle=sampler_shuffle,
+        loader_backend=loader_backend, collate_fn=bundle.collate_fn, augmentation_config=augmentation_config, shuffle=sampler_shuffle,
     )
     loader_b = _build_loader(
         bundle.partition_b, batch_size, device=device, num_workers=args.num_workers,
         seed=args.random_seed + 202, prefetch_factor=args.prefetch_factor,
-        loader_backend=loader_backend, augmentation_config=augmentation_config, shuffle=sampler_shuffle,
+        loader_backend=loader_backend, collate_fn=bundle.collate_fn, augmentation_config=augmentation_config, shuffle=sampler_shuffle,
     )
     if bundle.modular:
         loader_a = _DeviceCachedLoader(loader_a, device, shuffle=args.shuffle, seed=args.random_seed + 101)
@@ -2532,13 +2635,13 @@ def main() -> None:
         eval_loader_a = _build_loader(
             bundle.partition_a, eval_batch_size, device=device, num_workers=eval_num_workers,
             seed=args.random_seed + 101, prefetch_factor=args.prefetch_factor,
-            loader_backend=loader_backend, augmentation_config=augmentation_config,
+            loader_backend=loader_backend, collate_fn=bundle.collate_fn, augmentation_config=augmentation_config,
             is_train=False,
         )
         eval_loader_b = _build_loader(
             bundle.partition_b, eval_batch_size, device=device, num_workers=eval_num_workers,
             seed=args.random_seed + 202, prefetch_factor=args.prefetch_factor,
-            loader_backend=loader_backend, augmentation_config=augmentation_config,
+            loader_backend=loader_backend, collate_fn=bundle.collate_fn, augmentation_config=augmentation_config,
             is_train=False,
         )
     logger.info("epoch evaluation batch_size=%d num_workers=%d", eval_batch_size, eval_num_workers)
@@ -2557,7 +2660,7 @@ def main() -> None:
         num_workers=args.num_workers,
         seed=args.random_seed + 303,
         prefetch_factor=args.prefetch_factor,
-        loader_backend=loader_backend, augmentation_config=flatness_augmentation_config,
+        loader_backend=loader_backend, collate_fn=bundle.collate_fn, augmentation_config=flatness_augmentation_config,
         is_train=False, distributed_loader=False,
     ) if args.relative_flatness or args.flatness_from_checkpoint else None
     flatness_loader_b = _build_loader(
@@ -2567,7 +2670,7 @@ def main() -> None:
         num_workers=args.num_workers,
         seed=args.random_seed + 404,
         prefetch_factor=args.prefetch_factor,
-        loader_backend=loader_backend, augmentation_config=flatness_augmentation_config,
+        loader_backend=loader_backend, collate_fn=bundle.collate_fn, augmentation_config=flatness_augmentation_config,
         is_train=False, distributed_loader=False,
     ) if args.relative_flatness or args.flatness_from_checkpoint else None
     model_type_name = bundle.ml_setup.model_type.name
@@ -2699,6 +2802,7 @@ def main() -> None:
         "random_seed": args.random_seed,
         "permutation_file": "split_permutation.pt",
         "loader_backend": loader_backend,
+        **({"clip_pretrained_encoders": bool(args.clip_pretrained)} if bundle.collate_fn is not None else {}),
         "run_order": list(runs),
         "runs": runs,
         "aggregate": {

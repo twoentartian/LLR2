@@ -30,6 +30,7 @@ class NanoCLIP(L.LightningModule):
             unfreeze_n_blocks=4,
             lr=0.001,
             freeze_encoder=False,
+            pretrained=True,
     ):
         super().__init__()
 
@@ -40,9 +41,11 @@ class NanoCLIP(L.LightningModule):
         self.lr = lr
 
         self.img_encoder = ImageEncoder(self.embed_size, self.img_model,
-                                        freeze = freeze_encoder, unfreeze_n_blocks=unfreeze_n_blocks)
+                                        freeze = freeze_encoder, unfreeze_n_blocks=unfreeze_n_blocks,
+                                        pretrained=pretrained)
         self.txt_encoder = TextEncoder(self.embed_size, self.txt_model,
-                                       freeze = freeze_encoder, unfreeze_n_blocks=unfreeze_n_blocks)
+                                       freeze = freeze_encoder, unfreeze_n_blocks=unfreeze_n_blocks,
+                                       pretrained=pretrained)
         self.loss_fn = ContrastiveLoss(temperature=0.05)
 
         self.num_training_batches_per_epoch = None

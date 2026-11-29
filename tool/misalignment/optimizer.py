@@ -98,6 +98,11 @@ class MisalignmentOptimizationSetup:
                 default_lr = 5e-4 if model_name.startswith("vit_") else 3e-4
                 minimum_lr_ratio = 0.0
             default_warmup = 5
+        elif dataset_name == "flickr30k":
+            # NanoCLIP recipe (complete_ml_setup): AdamW, LR 1e-3, wd 4e-4,
+            # 5 warmup epochs, cosine to 1e-5, 400 epochs at batch 128.
+            default_optimizer, default_lr, default_wd, default_epochs = "adamw", 1e-3, 4e-4, 400
+            minimum_lr_ratio, default_warmup = 1e-5 / default_lr, 5
         else:
             raise NotImplementedError(f"No misalignment optimizer preset for {dataset_name!r}")
 

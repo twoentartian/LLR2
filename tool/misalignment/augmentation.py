@@ -26,6 +26,9 @@ from torchvision import transforms
 from py_src.ml_setup_dataset import get_imagenet_preprocessing
 
 IMAGENET_DATASETS = frozenset({"imagenet1k", "imagenet21k_p"})
+# Image-text datasets for contrastive models (NanoCLIP).
+CLIP_DATASETS = frozenset({"flickr30k"})
+_CLIP_MEAN, _CLIP_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 
 _SUPPORTED_LEVELS = {
     "mnist": (0, 1, 2, 3),
@@ -34,6 +37,7 @@ _SUPPORTED_LEVELS = {
     "noise_cifar10": (0, 1, 2, 3),
     "imagenet1k": (0, 1, 2, 3),
     "imagenet21k_p": (0, 1),
+    "flickr30k": (0,),
     "modular": (0,),
 }
 
@@ -92,6 +96,10 @@ def describe_augmentation(
     operations: list[str] = []
     if dataset_name == "modular":
         image_size = None
+    elif dataset_name in CLIP_DATASETS:
+        # NanoCLIP's deterministic validation transform.
+        image_size = 224
+        operations.extend(["Resize(size=(224, 224))", "ToTensor", "Normalize(ImageNet constants)"])
     elif dataset_name == "mnist":
         image_size = 28
         if level >= 1:
@@ -157,6 +165,13 @@ def build_augmentation(
     if dataset_name == "modular":
         return None
 
+    if dataset_name in CLIP_DATASETS:
+        return transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(_CLIP_MEAN, _CLIP_STD),
+        ])
+
     if dataset_name == "mnist":
         raw_data = ml_setup.training_data.data
         mean = float(raw_data.float().mean().item() / 255.0)
@@ -213,4 +228,4 @@ def build_augmentation(
     return transform
 
 
-__all__ = ["build_augmentation", "describe_augmentation", "parse_augmentation_level"]
+__all__ = ["CLIP_DATASETS", "build_augmentation", "describe_augmentation", "parse_augmentation_level"]

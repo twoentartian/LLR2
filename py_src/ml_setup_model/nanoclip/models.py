@@ -8,7 +8,7 @@
 
 import torch
 import torch.nn as nn
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel
 
 
 class ImageEncoder(nn.Module):
@@ -19,11 +19,12 @@ class ImageEncoder(nn.Module):
         # 'dinov2_vitg14' # let's not use huge models for this simple task
     ]
 
-    def __init__(self, output_dim=64, img_model='dinov2_vits14', freeze=True, unfreeze_n_blocks=4):
+    def __init__(self, output_dim=64, img_model='dinov2_vits14', freeze=True, unfreeze_n_blocks=4, pretrained=True):
         super().__init__()
         if img_model not in self.SUPPORTED_MODELS:
             raise ValueError(f'Invalid model name. Choose between {self.SUPPORTED_MODELS}')
-        self.encoder = torch.hub.load('facebookresearch/dinov2', img_model)
+        # pretrained=False builds the architecture with DINOv2's own random initialization.
+        self.encoder = torch.hub.load('facebookresearch/dinov2', img_model, pretrained=pretrained)
 
         if freeze:
             # freeze all parameters
@@ -49,10 +50,15 @@ class ImageEncoder(nn.Module):
 
 
 class TextEncoder(nn.Module):
-    def __init__(self, output_dim=64, lang_model="sentence-transformers/all-MiniLM-L6-v2", freeze=True, unfreeze_n_blocks=4):
+    def __init__(self, output_dim=64, lang_model="sentence-transformers/all-MiniLM-L6-v2", freeze=True, unfreeze_n_blocks=4,
+                 pretrained=True):
         super().__init__()
         self.lang_model = lang_model
-        self.encoder = AutoModel.from_pretrained(lang_model)
+        if pretrained:
+            self.encoder = AutoModel.from_pretrained(lang_model)
+        else:
+            # Same architecture (from the model config), randomly initialized weights.
+            self.encoder = AutoModel.from_config(AutoConfig.from_pretrained(lang_model))
 
         if freeze:
             # freeze all parameters

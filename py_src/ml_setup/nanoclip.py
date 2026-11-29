@@ -11,7 +11,8 @@ from py_src.ml_setup_model import ModelType
 from py_src.ml_setup_model.nanoclip import ContrastiveLoss, NanoCLIP
 
 
-def nanoclip_flickr30k_default(override_dataset: Optional[DatasetSetup] = None) -> MLSetup:
+def nanoclip_flickr30k_default(override_dataset: Optional[DatasetSetup] = None, pretrained: bool = True) -> MLSetup:
+    """NanoCLIP on Flickr30k; ``pretrained=False`` randomly initializes both encoders."""
     txt_model_name = "sentence-transformers/all-MiniLM-L6-v2"
     dataset = override_dataset if override_dataset is not None else dataset_flickr30k()
 
@@ -22,6 +23,7 @@ def nanoclip_flickr30k_default(override_dataset: Optional[DatasetSetup] = None) 
         embed_size=64,
         lr=0.001,
         freeze_encoder=False,
+        pretrained=pretrained,
     )
     tokenizer = AutoTokenizer.from_pretrained(txt_model_name)
     criterion = ContrastiveLoss(temperature=0.05)

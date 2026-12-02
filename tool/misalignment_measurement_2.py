@@ -170,6 +170,7 @@ def _default_model_type(dataset_name: str) -> str:
         "imagenet1k": "resnet18_bn",
         "imagenet21k_p": "vit_b_32",
         "flickr30k": "nanoclip_default",
+        "flowers102": "ddpm_flowers102",
         "modular": "transformer_for_grokking",
     }[dataset_name]
 
@@ -471,6 +472,119 @@ def _load_clip_bundle(args, dataset_name: str, model_type: str, augmentation: in
     )
 
 
+class _RescaleToSymmetric:
+    """Map [0, 1] pixels to [-1, 1], the DDPM data range."""
+
+    def __call__(self, sample: torch.Tensor) -> torch.Tensor:
+        return 2 * sample - 1
+
+
+# Every evaluation draws the same (timestep, noise) per example: evaluation
+# loaders are unshuffled, so position i of each half always gets draw i.
+DIFFUSION_EVAL_SEED = 20261201
+
+
+def _diffusion_core(model: nn.Module) -> nn.Module | None:
+    """Return the trained GaussianDiffusion inside a (compiled) DDPM model.
+
+    CIFAR uses the vendored ``ddpm`` GaussianDiffusion (noise prediction);
+    Flowers102 wraps lucidrains' GaussianDiffusion in ``train_diffusion``.
+    """
+    base = getattr(model, "_orig_mod", model)
+    base = getattr(base, "train_diffusion", base)
+    if hasattr(base, "perturb_x") or hasattr(base, "q_sample") and hasattr(base, "p_losses"):
+        return base
+    return None
+
+
+def _is_diffusion_model(model: nn.Module) -> bool:
+    return _diffusion_core(model) is not None
+
+
+def _diffusion_transform_description(model: nn.Module) -> str:
+    if hasattr(_diffusion_core(model), "q_sample"):
+        return "Resize(128), CenterCrop(128), ToTensor (no flip); the model maps [0, 1] to [-1, 1]"
+    return "ToTensor, rescale to [-1, 1] (no flip)"
+
+
+def _load_diffusion_bundle(args, dataset_name: str, model_type: str, augmentation: int) -> DatasetBundle:
+    """DDPM: merge the preset train/test images and split them into halves.
+
+    The loss is the preset's training loss. Labels are ignored
+    (unconditional models). The EMA copy is frozen: it is not part of the
+    objective and is never updated here.
+    """
+    if augmentation != 0:
+        raise ValueError(f"{model_type} supports only --augmentation none/0")
+    from torchvision import transforms
+
+    factory_preset = getattr(args, "model_preset", None) or 0
+    ml_setup = get_ml_setup_from_config(model_type, dataset_type=dataset_name, preset=factory_preset)
+    if not _is_diffusion_model(ml_setup.model):
+        raise TypeError(f"{model_type} is not a GaussianDiffusion model")
+    # CIFAR keeps its EMA copy as a registered submodule; the Flowers102
+    # wrapper already excludes and freezes its EMA model.
+    for name in ("ema_model", "ema_diffusion"):
+        ema = getattr(ml_setup.model, name, None)
+        if ema is not None:
+            ema.requires_grad_(False)
+    ml_setup.training_data.transform = None
+    ml_setup.testing_data.transform = None
+    source = ConcatDataset([ml_setup.training_data, ml_setup.testing_data])
+    if dataset_name == "cifar10":
+        transform = transforms.Compose([transforms.ToTensor(), _RescaleToSymmetric()])
+    elif dataset_name == "flowers102":
+        transform = build_augmentation(ml_setup, dataset_name, 0)
+    else:
+        raise ValueError(f"no DDPM transform for {dataset_name!r}")
+    combined = AugmentedDataset(source, transform, seed=args.random_seed, stochastic=False)
+    partition_a, partition_b, permutation, excluded = _split_dataset(
+        combined, seed=args.split_seed, odd_size_policy=args.odd_size_policy,
+    )
+    return DatasetBundle(
+        partition_a=partition_a,
+        partition_b=partition_b,
+        ml_setup=ml_setup,
+        dataset_name=dataset_name,
+        dataset_type_name=dataset_name,
+        source_examples=len(combined),
+        permutation=permutation,
+        excluded_indices=excluded,
+        modular=False,
+        model_preset=factory_preset,
+    )
+
+
+def _diffusion_example_losses(model: nn.Module, images: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    """Per-image training loss at a generator-drawn timestep and noise."""
+    base = _diffusion_core(model)
+    count = images.shape[0]
+    timesteps = torch.randint(0, base.num_timesteps, (count,), device=images.device, generator=generator)
+    noise = torch.randn(images.shape, device=images.device, generator=generator, dtype=images.dtype)
+    if hasattr(base, "q_sample"):
+        # lucidrains p_losses without its random parts (offset noise and
+        # self-conditioning are off in the preset): weighted MSE per image.
+        if base.offset_noise_strength > 0 or base.self_condition:
+            raise NotImplementedError("offset noise / self-conditioning are not supported")
+        start = base.normalize(images)
+        prediction = base.model(base.q_sample(x_start=start, t=timesteps, noise=noise), timesteps, None)
+        if base.objective == "pred_noise":
+            target = noise
+        elif base.objective == "pred_x0":
+            target = start
+        elif base.objective == "pred_v":
+            target = base.predict_v(start, timesteps, noise)
+        else:
+            raise ValueError(f"unknown diffusion objective {base.objective!r}")
+        error = (prediction.float() - target.float()).square().flatten(1).mean(dim=1)
+        return error * base.loss_weight[timesteps].float()
+    estimated = base.model(base.perturb_x(images, timesteps, noise), timesteps, None)
+    error = estimated.float() - noise.float()
+    if base.loss_type == "l1":
+        return error.abs().flatten(1).mean(dim=1)
+    return error.square().flatten(1).mean(dim=1)
+
+
 def load_dataset_bundle(args) -> DatasetBundle:
     dataset_name = _normalize_dataset_name(args.dataset)
     model_type = args.model_type or _default_model_type(dataset_name)
@@ -481,6 +595,8 @@ def load_dataset_bundle(args) -> DatasetBundle:
         return _load_modular_bundle(args, model_type)
     if dataset_name in CLIP_DATASETS:
         return _load_clip_bundle(args, dataset_name, model_type, augmentation)
+    if model_type.startswith("ddpm_"):
+        return _load_diffusion_bundle(args, dataset_name, model_type, augmentation)
     if dataset_name not in {"mnist", "cifar10", "cifar100", "noise_cifar10", *IMAGENET_DATASETS}:
         raise ValueError(f"unsupported dataset {dataset_name!r}")
     return _load_image_bundle(args, dataset_name, model_type, augmentation)
@@ -539,6 +655,11 @@ def _loss_and_accuracy(
         accuracy = (logits.argmax(dim=-2) == target).all(dim=-1).float().mean()
         return loss, accuracy
 
+    if _is_diffusion_model(model):
+        # Training: the preset forward draws a random timestep and noise.
+        # A diffusion model has no accuracy; the misalignment is the loss gap.
+        loss = model(batch[0])
+        return loss, torch.full((), float("nan"), device=loss.device)
     # Matched by name: importing NanoCLIP's loss pulls in faiss and lightning.
     if type(criterion).__name__ == "ContrastiveLoss":
         return _clip_loss_and_accuracy(model, batch, criterion)
@@ -574,6 +695,15 @@ def evaluate_partition(
     model.eval()
     totals = torch.zeros(2, dtype=torch.float64, device=device)
     example_count = 0
+    diffusion = _is_diffusion_model(model)
+    generator = None
+    if diffusion:
+        if distributed.enabled() and distributed.world_size() > 1:
+            # Each rank would see a different shard order, so the per-example
+            # (timestep, noise) draws would no longer be fixed.
+            raise NotImplementedError("diffusion evaluation needs a single process")
+        generator = torch.Generator(device=device)
+        generator.manual_seed(DIFFUSION_EVAL_SEED)
     capture_context = tokenizer_monitor.capture() if tokenizer_monitor is not None else contextlib.nullcontext()
     norm_capture_context = token_norm_monitor.capture() if token_norm_monitor is not None else contextlib.nullcontext()
     autocast_context = inference_autocast(device, precision)
@@ -587,7 +717,11 @@ def evaluate_partition(
             )
         for raw_batch in batches:
             batch = _move_batch(raw_batch, device)
-            loss, accuracy = _loss_and_accuracy(model, batch, criterion, modular=modular, eq_position=eq_position)
+            if diffusion:
+                losses = _diffusion_example_losses(model, batch[0], generator)
+                loss, accuracy = losses.mean(), torch.zeros((), device=losses.device)
+            else:
+                loss, accuracy = _loss_and_accuracy(model, batch, criterion, modular=modular, eq_position=eq_position)
             count = int(batch["text"].shape[0] if modular else batch[0].shape[0])
             totals.add_(torch.stack((loss, accuracy)).to(dtype=torch.float64), alpha=count)
             example_count += count
@@ -601,11 +735,14 @@ def evaluate_partition(
         token_norm_monitor.synchronize()
     if example_count == 0:
         raise ValueError("cannot evaluate an empty partition")
-    return LossMetrics(
+    metrics = LossMetrics(
         loss=loss_sum / example_count, accuracy=correct_sum / example_count, examples=example_count,
         tokenizer_nonzero_ratio=tokenizer_monitor.nonzero_ratio if tokenizer_monitor is not None else None,
         token_norms=token_norm_monitor.statistics if token_norm_monitor is not None else None,
     )
+    if diffusion:
+        metrics.accuracy = float("nan")  # undefined for a generative model
+    return metrics
 
 
 def _append_tokenizer_metrics(row: dict[str, float], train: LossMetrics, val: LossMetrics) -> str:
@@ -1887,7 +2024,8 @@ def parse_args() -> argparse.Namespace:
         "--dataset_type",
         dest="dataset",
         type=_normalize_dataset_name,
-        choices=["mnist", "cifar10", "cifar100", "noise_cifar10", "imagenet1k", "imagenet21k_p", "flickr30k", "modular"],
+        choices=["mnist", "cifar10", "cifar100", "noise_cifar10", "imagenet1k", "imagenet21k_p", "flickr30k",
+                 "flowers102", "modular"],
         required=True,
     )
     parser.add_argument("--dataset_path", default=None, help="modular dataset folder containing train.txt/val.txt")
@@ -2803,6 +2941,12 @@ def main() -> None:
         "permutation_file": "split_permutation.pt",
         "loader_backend": loader_backend,
         **({"clip_pretrained_encoders": bool(args.clip_pretrained)} if bundle.collate_fn is not None else {}),
+        **({"diffusion": {
+            "transform": _diffusion_transform_description(bundle.ml_setup.model),
+            "loss": "per-image training loss at one fixed (timestep, noise) draw per image",
+            "eval_seed": DIFFUSION_EVAL_SEED,
+            "accuracy": "undefined (NaN); the misalignment measure is the loss gap",
+        }} if _is_diffusion_model(bundle.ml_setup.model) else {}),
         "run_order": list(runs),
         "runs": runs,
         "aggregate": {

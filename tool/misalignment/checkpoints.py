@@ -68,13 +68,20 @@ class GapCheckpointTracker:
             "train_accuracy": float(row["train_accuracy"]),
             "val_accuracy": float(row["val_accuracy"]),
         }
-        if not all(math.isfinite(value) for value in metrics.values()):
+        # Models without an accuracy (diffusion) report NaN for both halves;
+        # they are ranked by loss gap only.
+        accuracy_undefined = math.isnan(metrics["train_accuracy"]) and math.isnan(metrics["val_accuracy"])
+        if accuracy_undefined:
+            metrics["train_accuracy"] = metrics["val_accuracy"] = None
+        if not all(value is None or math.isfinite(value) for value in metrics.values()):
             logger.warning("skipping non-finite gap checkpoint at epoch %d", epoch)
             return
         point = {
             "epoch": epoch,
             **metrics,
-            "abs_accuracy_gap": abs(metrics["train_accuracy"] - metrics["val_accuracy"]),
+            "abs_accuracy_gap": (
+                None if accuracy_undefined else abs(metrics["train_accuracy"] - metrics["val_accuracy"])
+            ),
             "abs_loss_gap": abs(metrics["train_loss"] - metrics["val_loss"]),
             "checkpoint": f"{self.checkpoint_folder.name}/epoch_{epoch:06d}.model.pt",
         }
@@ -82,7 +89,8 @@ class GapCheckpointTracker:
             point["learning_rate"] = float(row["learning_rate"])
         candidates = {**self._points, epoch: point}
         accuracy_epochs = sorted(
-            candidates, key=lambda item: (-candidates[item]["abs_accuracy_gap"], item)
+            (item for item in candidates if candidates[item]["abs_accuracy_gap"] is not None),
+            key=lambda item: (-candidates[item]["abs_accuracy_gap"], item),
         )[: self.top_k]
         loss_epochs = sorted(
             candidates, key=lambda item: (-candidates[item]["abs_loss_gap"], item)

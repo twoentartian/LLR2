@@ -72,6 +72,16 @@ class MisalignmentOptimizationSetup:
         elif dataset_name in ("mnist", "mnist_224"):
             default_optimizer, default_lr, default_wd, default_epochs = "sgd", 0.01, 0.0, 20
             minimum_lr_ratio, default_warmup = 0.0, 0
+        elif model_name.startswith("ddpm") and dataset_name == "flowers102":
+            # DDPM Flowers102 recipe (complete_ml_setup): Adam, LR 8e-5,
+            # wd 1e-6, constant LR, 700 epochs at batch 32 x 2 accumulation.
+            default_optimizer, default_lr, default_wd, default_epochs = "adam", 8e-5, 1e-6, 700
+            minimum_lr_ratio, default_warmup = 1.0, 0
+        elif model_name.startswith("ddpm") and dataset_name == "cifar10":
+            # DDPM CIFAR-10 recipe (complete_ml_setup): Adam, LR 2e-4, no
+            # weight decay, constant LR, 512 epochs at batch 128.
+            default_optimizer, default_lr, default_wd, default_epochs = "adam", 2e-4, 0.0, 512
+            minimum_lr_ratio, default_warmup = 1.0, 0
         elif dataset_name in ("cifar10", "cifar10_224", "cifar100", "cifar100_224", "noise_cifar10"):
             default_optimizer, default_lr, default_wd, default_epochs = "sgd", 0.1, 5e-4, 70
             if preset == 1:

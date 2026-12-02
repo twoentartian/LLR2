@@ -38,6 +38,7 @@ _SUPPORTED_LEVELS = {
     "imagenet1k": (0, 1, 2, 3),
     "imagenet21k_p": (0, 1),
     "flickr30k": (0,),
+    "flowers102": (0,),
     "modular": (0,),
 }
 
@@ -96,6 +97,11 @@ def describe_augmentation(
     operations: list[str] = []
     if dataset_name == "modular":
         image_size = None
+    elif dataset_name == "flowers102":
+        # DDPM@Flowers102 preset transform without its random flip; the
+        # model rescales [0, 1] pixels to [-1, 1] internally.
+        image_size = 128
+        operations.extend(["Resize(128)", "CenterCrop(128)", "ToTensor"])
     elif dataset_name in CLIP_DATASETS:
         # NanoCLIP's deterministic validation transform.
         image_size = 224
@@ -164,6 +170,9 @@ def build_augmentation(
     dataset_name, level = _validate(dataset_name, level, input_size)
     if dataset_name == "modular":
         return None
+
+    if dataset_name == "flowers102":
+        return transforms.Compose([transforms.Resize(128), transforms.CenterCrop(128), transforms.ToTensor()])
 
     if dataset_name in CLIP_DATASETS:
         return transforms.Compose([

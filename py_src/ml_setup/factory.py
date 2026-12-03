@@ -348,6 +348,12 @@ def _build(mt: ModelType, dt, preset: int, device, *, use_dali: bool = False, da
             return nanoclip_flickr30k_default()
         raise _nie(mt, dt)
 
+    elif mt == ModelType.pythia_14m:
+        from .pythia import pythia14m_tinystories
+        if _default or dt == DatasetType.tinystories:
+            return pythia14m_tinystories()
+        raise _nie(mt, dt)
+
     elif mt == ModelType.transformer_for_grokking:
         from .grokking import (
             arithmetic_addition_grokking,

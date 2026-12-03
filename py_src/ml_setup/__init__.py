@@ -39,6 +39,7 @@ from .ddpm_cifar import ddpm_cifar10
 from .ddpm_flowers import ddpm_flowers102
 from .grokking import (arithmetic_addition_grokking,arithmetic_cubepoly_grokking,arithmetic_cube2_grokking,arithmetic_unknown_exp_grokking)
 from .nanoclip import nanoclip_flickr30k_default
+from .pythia import pythia14m_tinystories
 
 # Compatibility name used by DFL_torch simulator configuration files.
 MlSetup = MLSetup
@@ -77,4 +78,5 @@ __all__ = [
     "arithmetic_cube2_grokking",
     "arithmetic_unknown_exp_grokking",
     "nanoclip_flickr30k_default",
+    "pythia14m_tinystories",
     ]

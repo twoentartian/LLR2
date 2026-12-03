@@ -13,7 +13,7 @@ import torch
 from py_src.language_model.pile import ExactTokenBatchSampler, PileTokenDataset
 from py_src.language_model.pythia import build_pythia, pythia_14m_config
 from test.test_pile_preparation import make_source
-from tool.prepare_pile import prepare
+from tool.pythia_pile.prepare_pile import prepare
 
 
 def corpus(tmp_path):
@@ -100,7 +100,7 @@ def test_official_architecture_random_initialization():
     )
     assert (
         first.model.gpt_neox.embed_in.weight.data_ptr()
-        != first.model.lm_head.weight.data_ptr()
+        != first.model.get_output_embeddings().weight.data_ptr()
     )
 
 
@@ -127,7 +127,7 @@ def run_training(
             f"--nproc_per_node={world}",
         ]
     command += [
-        "tool/train_pythia.py",
+        "tool/pythia_pile/train_pythia.py",
         "--data",
         str(root),
         "--output",

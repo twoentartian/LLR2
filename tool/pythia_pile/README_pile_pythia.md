@@ -11,7 +11,7 @@ contains the expanded ~300B-token Pythia training sequence, including repeated
 presentations. Do not truncate that sequence and assume it is a unique-document pass.
 Official near-deduplication does not promise that all remaining text fragments differ.
 
-`tool/prepare_pile.py` downloads no model weights and performs no new text tokenization.
+`tool/pythia_pile/prepare_pile.py` downloads no model weights and performs no new text tokenization.
 It pins the dataset commit on first download, verifies upstream SHA256 hashes, and
 downloads only Pythia's configuration/tokenizer assets, pinned to a model commit too.
 The MMIDIDX format and initialization sources are linked in code comments.
@@ -75,7 +75,7 @@ during GPU training. Persistent run outputs go under `/gpfs/home6/ytian1/llr2-ru
 Portable entry point:
 
 ```bash
-torchrun --standalone --nproc_per_node=4 tool/train_pythia.py \
+torchrun --standalone --nproc_per_node=4 tool/pythia_pile/train_pythia.py \
   --data /path/to/ab_seed42 --output /path/to/run \
   --partition AB --epochs 1 --sequence-length 2048 \
   --micro-batch-size 16 --gradient-accumulation 16
@@ -141,7 +141,7 @@ extension is required for the Pile entry point.
 
 ## 3. Misalignment on the A/B halves
 
-`tool/misalignment_pythia.py` is the language-model counterpart of
+`tool/pythia_pile/misalignment_pythia.py` is the language-model counterpart of
 `misalignment_measurement_2.py --objective normalized_two_sided`. Both orientations
 (A as train/B as val, then B as train/A as val) start from the seed-42 random
 initialization, identical to the ordinary run's `initial_model.pt`. Each step computes
@@ -176,3 +176,24 @@ token budget/tail handling, seeded architecture construction, exact CPU resume, 
 2/4-rank Gloo gradient/optimizer equivalence to one-process training. CUDA BF16/SDPA
 and compiled training require a separate GPU smoke check. Full-corpus throughput
 and four-H100 NCCL behavior must be measured on SURF; CPU tests do not establish them.
+
+## TinyStories (small-corpus counterpart)
+
+`prepare_tinystories.py` writes the same uint16 manifest format from
+[roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories)
+(`TinyStoriesV2-GPT4-{train,valid}.txt`), tokenized with the Pythia tokenizer and
+EOS appended to every story, so the Pile tools above read it unchanged.
+
+```bash
+python tool/pythia_pile/prepare_tinystories.py tokenize                      # -> ~/dataset/tinystories (train/validation)
+python tool/pythia_pile/prepare_tinystories.py split --half-tokens 100000    # -> ~/dataset/tinystories/ab_seed2026_half100000
+python tool/pythia_pile/misalignment_pythia.py --data ~/dataset/tinystories/ab_seed2026_half100000 \
+    --output <run> --sequence-length 512 --micro-batch-size 16 --gradient-accumulation 1 \
+    --epochs 1540 --eval-interval 100 --eval-batch-size 64
+```
+
+Halves are whole stories from the train split, shuffled with `PCG64(seed)` and dealt
+alternately to A and B until each holds `--half-tokens` tokens; with the same seed a
+larger half contains every story of a smaller one. The tokenized official splits are
+also the `pythia_14m`@`tinystories` ml_setup preset (`py_src/ml_setup/pythia.py`,
+`tinystories_path` in `dataset_env.py`).

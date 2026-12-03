@@ -36,6 +36,8 @@ class DatasetType(Enum):
     imagenet21kp = imagenet21k_p
     # In-memory uniform noise with CIFAR-10 shape, split sizes and class count.
     noise_cifar10 = auto()
+    # TinyStories (V2, GPT-4 stories) tokenized with the Pythia/GPT-NeoX tokenizer.
+    tinystories = auto()
 
 @dataclass
 class DatasetSetup:

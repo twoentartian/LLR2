@@ -13,6 +13,7 @@ default_path_imagenet100 = expand_path('~/dataset/imagenet100')
 default_path_imagenet10 = expand_path('~/dataset/imagenet10')
 default_path_flickr30k = expand_path('~/dataset/flickr30k')
 default_path_arithmetic = expand_path('~/dataset/arithmetic')
+default_path_tinystories = expand_path('~/dataset/tinystories')
 
 default_path_random_mnist = expand_path('~/dataset/random_mnist')
 default_path_random_cifar10 = expand_path('~/dataset/random_cifar10')
@@ -28,6 +29,7 @@ imagenet100_path = None
 imagenet10_path = None
 flickr30k_path = None
 flowers102_path = None
+tinystories_path = None
 
 # load override dataset path from dataset_env.py
 dataset_env_file_path = f"{os.path.dirname(os.path.abspath(__file__))}/dataset_env.py"
@@ -57,6 +59,9 @@ if os.path.exists(dataset_env_file_path):
     if hasattr(env, "flowers102_path"):
         flowers102_path = env.flowers102_path
         print("override flowers102_path: ", env.flowers102_path)
+    if hasattr(env, "tinystories_path"):
+        tinystories_path = expand_path(env.tinystories_path)
+        print("override tinystories_path: ", tinystories_path)
 if imagenet1k_path is None:
     imagenet1k_path = default_path_imagenet1k
 if imagenet21k_p_path is None:
@@ -69,3 +74,5 @@ if flickr30k_path is None:
     flickr30k_path = default_path_flickr30k
 if flowers102_path is None:
     flowers102_path = default_path_flowers102
+if tinystories_path is None:
+    tinystories_path = default_path_tinystories

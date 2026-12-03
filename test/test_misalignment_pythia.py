@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tool" / "pythia_pile"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tool"))
 
 import misalignment_pythia as mp
@@ -19,7 +20,7 @@ from py_src.language_model.pile import PileTokenDataset
 from py_src.language_model.pythia import build_pythia
 from test.test_pile_preparation import make_source
 from test.test_pythia_pile import tiny_config
-from tool.prepare_pile import prepare
+from tool.pythia_pile.prepare_pile import prepare
 
 REPO = Path(__file__).resolve().parents[1]
 TIMING = {"tokens_per_second", "eval_seconds"}
@@ -38,7 +39,7 @@ def run(root, config, output, *, world=1, max_steps=None, resume=False, directio
     if world > 1:
         command += ["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={world}"]
     command += [
-        "tool/misalignment_pythia.py", "--data", str(root), "--output", str(output),
+        "tool/pythia_pile/misalignment_pythia.py", "--data", str(root), "--output", str(output),
         "--model-config", str(config), "--sequence-length", "5", "--cpu", "--precision", "fp32",
         "--micro-batch-size", str(4 // world), "--gradient-accumulation", "2", "--no-compile",
         "--log-interval", "1", "--eval-interval", "2", "--eval-sequences", "6", "--eval-batch-size", "4",

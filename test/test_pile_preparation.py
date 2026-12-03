@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tool.prepare_pile import SOURCE_PREFIX, prepare, read_index
+from tool.pythia_pile.prepare_pile import SOURCE_PREFIX, prepare, read_index
 
 
 def make_source(root: Path, documents, *, shard_bytes=14):

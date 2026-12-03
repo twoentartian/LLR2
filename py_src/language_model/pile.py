@@ -1,4 +1,5 @@
-"""Read the document-isolated A/B corpus produced by tool/prepare_pile.py."""
+"""Read document-isolated token corpora (tool/pythia_pile/prepare_pile.py and
+prepare_tinystories.py write the same manifest format)."""
 
 from __future__ import annotations
 
@@ -24,8 +25,11 @@ class PileTokenDataset(Dataset):
     """
 
     def __init__(self, directory, *, partitions="AB", sequence_length=2048):
-        if partitions not in ("A", "B", "AB") or sequence_length <= 0:
-            raise ValueError("Use A, B or AB and a positive sequence length")
+        # "A", "B" and "AB" are the Pile/TinyStories halves; any other single
+        # manifest partition (e.g. "train", "validation") can be named directly.
+        if sequence_length <= 0:
+            raise ValueError("Use a positive sequence length")
+        names = tuple(partitions) if partitions in ("A", "B", "AB") else (partitions,)
         self.directory = Path(directory)
         content = (self.directory / "manifest.json").read_bytes()
         self.fingerprint = hashlib.sha256(content).hexdigest()
@@ -44,7 +48,9 @@ class PileTokenDataset(Dataset):
         self.target_tokens = 0
         self._maps = {}
         examples = 0
-        for name in partitions:
+        for name in names:
+            if name not in self.manifest.get("partitions", {}):
+                raise ValueError(f"Partition {name!r} is not in the manifest")
             details = self.manifest["partitions"][name]
             path = self.directory / details["data"]
             if path.parent.resolve() != self.directory.resolve():

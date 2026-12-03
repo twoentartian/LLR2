@@ -17,6 +17,7 @@ class ApplicationType(Enum):
     classifier = auto()
     diffusion = auto()
     clip = auto()
+    language_model = auto()
     unknown = auto()
 
 @dataclass

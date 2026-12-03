@@ -26,7 +26,7 @@ A training checkpoint is written after every evaluation point and when a stop
 is requested (SIGUSR1/SIGTERM or ``--max-steps``); ``--resume`` continues an
 interrupted orientation exactly and skips finished ones.
 
-Example: torchrun --standalone --nproc_per_node=4 tool/misalignment_pythia.py \
+Example: torchrun --standalone --nproc_per_node=4 tool/pythia_pile/misalignment_pythia.py \
     --data /path/to/ab_seed42 --output /path/to/run
 """
 
@@ -43,8 +43,10 @@ import sys
 import time
 from pathlib import Path
 
-TOOL_DIR = Path(__file__).resolve().parent
-for path in (TOOL_DIR.parent, TOOL_DIR):
+SCRIPT_DIR = Path(__file__).resolve().parent
+TOOL_DIR = SCRIPT_DIR.parent
+# Repository root (py_src), tool/ (misalignment package), this folder (train_pythia).
+for path in (TOOL_DIR.parent, TOOL_DIR, SCRIPT_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 

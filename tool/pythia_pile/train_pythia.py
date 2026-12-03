@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Train randomly initialized Pythia-14M on prepared Pile A/B, single node 1/2/4 GPUs.
 
-Example: torchrun --standalone --nproc_per_node=4 tool/train_pythia.py \
+Example: torchrun --standalone --nproc_per_node=4 tool/pythia_pile/train_pythia.py \
     --data /path/to/ab_seed42 --output /path/to/run
 """
 
@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import numpy as np
 import torch

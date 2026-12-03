@@ -49,4 +49,5 @@ class ModelType(Enum):
     binary_attention_cct_7_3x1_32 = auto()
     vit_b_32_rope = auto()
     vit_b_32_swiglu = auto()
+    pythia_14m = auto()
     

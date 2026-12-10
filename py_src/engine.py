@@ -128,6 +128,7 @@ class TrainResult:
     total_loss: float = 0.0
     total_count: int = 0
     total_correct: Optional[int] = None
+    total_accuracy_count: Optional[int] = None
     iterations: int = 0
     moving_average_loss: Optional[float] = None
     stop_reason: Optional[str] = None
@@ -140,7 +141,8 @@ class TrainResult:
     def accuracy(self) -> Optional[float]:
         if self.total_correct is None:
             return None
-        return self.total_correct / self.total_count if self.total_count else 0.0
+        count = self.total_count if self.total_accuracy_count is None else self.total_accuracy_count
+        return self.total_correct / count if count else 0.0
 
 
 @dataclass
@@ -148,6 +150,7 @@ class ValResult:
     total_loss: float = 0.0
     total_count: int = 0
     total_correct: Optional[int] = None
+    total_accuracy_count: Optional[int] = None
     extra: dict = field(default_factory=dict)
 
     @property
@@ -158,7 +161,8 @@ class ValResult:
     def accuracy(self) -> Optional[float]:
         if self.total_correct is None:
             return None
-        return self.total_correct / self.total_count if self.total_count else 0.0
+        count = self.total_count if self.total_accuracy_count is None else self.total_accuracy_count
+        return self.total_correct / count if count else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +296,8 @@ def train(
             result.total_count += out.sample_count
             if out.correct_count is not None:
                 result.total_correct = (result.total_correct or 0) + out.correct_count
+            if out.accuracy_count is not None:
+                result.total_accuracy_count = (result.total_accuracy_count or 0) + out.accuracy_count
             result.iterations += 1
 
             if step_optimizer:
@@ -370,6 +376,8 @@ def _val_local(
             result.total_count += out.sample_count
             if out.correct_count is not None:
                 result.total_correct = (result.total_correct or 0) + out.correct_count
+            if out.accuracy_count is not None:
+                result.total_accuracy_count = (result.total_accuracy_count or 0) + out.accuracy_count
             result.extra.update(out.extra)
 
     # let the adapter aggregate (e.g. Lightning collects metrics internally)
@@ -389,13 +397,15 @@ def _reduce_result(result: TrainResult | ValResult, device: Device) -> None:
         return
     totals = torch.tensor(
         [result.total_loss, result.total_count, result.total_correct or 0,
-         int(result.total_correct is not None)], dtype=torch.float64, device=device.device,
+         int(result.total_correct is not None), result.total_accuracy_count or 0,
+         int(result.total_accuracy_count is not None)], dtype=torch.float64, device=device.device,
     )
     distributed.sum_tensor(totals)
-    loss, count, correct, has_correct = totals.tolist()
+    loss, count, correct, has_correct, accuracy_count, has_accuracy_count = totals.tolist()
     result.total_loss = loss
     result.total_count = int(count)
     result.total_correct = int(correct) if has_correct else None
+    result.total_accuracy_count = int(accuracy_count) if has_accuracy_count else None
 
 
 def val(adapter: ModelAdapter, dataloader: Iterable, *, device: Device, precision: str = "bf16") -> ValResult:

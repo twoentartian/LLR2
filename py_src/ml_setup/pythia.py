@@ -18,7 +18,7 @@ from typing import Optional
 import torch
 
 from py_src.adapters import CustomStepAdapter
-from py_src.language_model.pythia import build_pythia
+from py_src.language_model.pythia import build_pythia, reinitialize_neox
 from py_src.ml_setup.ml_setup import ApplicationType, MLSetup
 from py_src.ml_setup_dataset import DatasetSetup, dataset_tinystories
 from py_src.ml_setup_model import ModelType
@@ -76,9 +76,12 @@ def pythia14m_tinystories(
 ) -> MLSetup:
     dataset = override_dataset if override_dataset is not None else dataset_tinystories(sequence_length)
     model = build_pythia()
+    adapter = CustomStepAdapter(model, _train_step, _evaluation_step)
+    # The steps only call model(...), so a compiled module can stand in.
+    adapter.supports_torch_compile = True
     return MLSetup(
         model=model,
-        adapter=CustomStepAdapter(model, _train_step, _evaluation_step),
+        adapter=adapter,
         model_type=ModelType.pythia_14m,
         training_data=dataset.train_data,
         testing_data=dataset.valdation_data,
@@ -87,6 +90,7 @@ def pythia14m_tinystories(
         has_normalization_layer=True,
         max_grad_norm=PYTHIA_MAX_GRAD_NORM,
         application_type=ApplicationType.language_model,
+        reinitialize_model_fn=reinitialize_neox,
     )
 
 

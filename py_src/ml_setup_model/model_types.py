@@ -50,4 +50,5 @@ class ModelType(Enum):
     vit_b_32_rope = auto()
     vit_b_32_swiglu = auto()
     pythia_14m = auto()
+    mdlm_14m = auto()
     

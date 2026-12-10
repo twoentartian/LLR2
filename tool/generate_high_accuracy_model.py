@@ -108,7 +108,8 @@ def maybe_enable_torch_compile(
     if not hasattr(torch, "compile"):
         child_logger.info("torch.compile unavailable in this PyTorch build")
         return
-    if not isinstance(adapter, (_adapters.StandardAdapter, _adapters.DiffusionAdapter)):
+    if not (isinstance(adapter, (_adapters.StandardAdapter, _adapters.DiffusionAdapter))
+            or getattr(adapter, "supports_torch_compile", False)):
         child_logger.info(
             "torch.compile skipped: adapter %s is not supported in this training path",
             type(adapter).__name__,
@@ -444,7 +445,8 @@ def training_model(
                       * arg_ml_setup.gradient_accumulate_every,
                       optimizer_steps_per_epoch)
 
-    if enable_validation and arg_ml_setup.application_type==ApplicationType.classifier:
+    if enable_validation and arg_ml_setup.application_type in (ApplicationType.classifier,
+                                                                ApplicationType.language_model):
         dataloader_test = arg_ml_setup.val_dataloader(
             DataloaderConfig(batch_size=run_config.get("batch_size"), num_workers=num_workers,
                              prefetch_factor=prefetch_factor, seed=random_seed or 0)
@@ -506,7 +508,7 @@ def training_model(
             lr_scheduler_lit = cast(Optional[torch.optim.lr_scheduler.LRScheduler], lr_scheduler_lit_raw)
             optimizer_cfg_raw, lr_scheduler_cfg_raw, epochs_cfg = FastTrainingSetup.get_optimizer_lr_scheduler_epoch(
                 arg_ml_setup, model, arg_preset, override_steps_per_epoch=optimizer_steps_per_epoch,
-                override_batch_size=run_config.get("batch_size"),
+                override_batch_size=run_config.get("batch_size"), override_epochs=epochs,
             )
             optimizer_cfg = cast(Optional[torch.optim.Optimizer], optimizer_cfg_raw)
             lr_scheduler_cfg = cast(Optional[torch.optim.lr_scheduler.LRScheduler], lr_scheduler_cfg_raw)
@@ -517,7 +519,7 @@ def training_model(
         else:
             optimizer_raw, lr_scheduler_raw, epochs_cfg = FastTrainingSetup.get_optimizer_lr_scheduler_epoch(
                 arg_ml_setup, model, arg_preset, override_steps_per_epoch=optimizer_steps_per_epoch,
-                override_batch_size=run_config.get("batch_size"),
+                override_batch_size=run_config.get("batch_size"), override_epochs=epochs,
             )
             optimizer = cast(Optional[torch.optim.Optimizer], optimizer_raw)
             lr_scheduler = cast(Optional[torch.optim.lr_scheduler.LRScheduler], lr_scheduler_raw)

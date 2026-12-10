@@ -197,3 +197,39 @@ alternately to A and B until each holds `--half-tokens` tokens; with the same se
 larger half contains every story of a smaller one. The tokenized official splits are
 also the `pythia_14m`@`tinystories` ml_setup preset (`py_src/ml_setup/pythia.py`,
 `tinystories_path` in `dataset_env.py`).
+
+## Masked diffusion LM (MDLM) on the same halves
+
+`--model mdlm_14m` runs the misalignment with a masked diffusion language model
+(`py_src/language_model/mdlm.py`): Pythia-14M's GPT-NeoX with identical parameters
+(14,067,712) and initialization (the same `--seed` gives the Pythia run's initial
+weights), but bidirectional attention and token 50277, the first unused slot of the
+50277-token Pythia tokenizer, as `[MASK]`. No timestep input, no dropout. The loss is
+the MDLM/SMDM/LLaDA ELBO: per sequence p ~ U[1e-3, 1] (antithetic over a micro-batch),
+each real token masked with probability p, `sum_masked CE / p` per real token. The
+`[MASK]` logit is removed. Accuracy is top-1 over masked tokens only, so it is not
+next-token accuracy. Evaluation position i gets one fixed masking draw in both halves
+and at every evaluation point. Training masks come from a per-rank generator that is
+checkpointed, so `--resume` is exact.
+
+Optimizer recipes are stored in `py_src/complete_ml_setup.py` (`LANGUAGE_MODEL_RECIPES`,
+also the `mdlm_14m`@`tinystories` presets 0/1/2) and chosen with `--recipe`. Explicit
+flags such as `--learning-rate` override single values:
+
+| recipe | source | LR (peak -> min) | betas | wd | warmup | schedule |
+|---|---|---|---|---|---|---|
+| `smdm` (default) | SMDM code (Nie et al. 2025); same as Prabhudesai et al. 2025 | 2e-4 -> 2e-5 | 0.9/0.95 | 0.1, all params | 1%, >= 100 steps | cosine |
+| `mdlm` | MDLM OWT config (Sahoo et al. 2024) | 3e-4 constant | 0.9/0.999 | 0 | 2500 steps | constant |
+| `pythia` | this README's Pythia recipe (matched to the AR runs) | 1e-3 -> 1e-4 | 0.9/0.95 | 0.1, matrices | 1% | cosine |
+
+Batch and budget stay those of the command line. The sources used 256x2048 (SMDM),
+512x1024 (MDLM) and 1024x2048 (Pythia) tokens per step. MDLM's EMA (0.9999) and DiT
+dropout (0.1) are not reproduced. SMDM and Prabhudesai et al. give MDMs the same
+optimizer as their AR baselines, so `--recipe pythia` is the controlled comparison with
+the Pythia@TinyStories runs.
+
+```bash
+python tool/pythia_pile/misalignment_pythia.py --model mdlm_14m --recipe smdm \
+    --data ~/dataset/tinystories/ab_seed2026_half1000000 --output <run> --sequence-length 512 \
+    --micro-batch-size 16 --gradient-accumulation 1 --epochs 163 --eval-interval 100 --eval-batch-size 64
+```

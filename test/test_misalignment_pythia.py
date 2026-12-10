@@ -89,7 +89,7 @@ def test_first_update_matches_manual_normalized_combination(tmp_path):
     val = mp.PartitionStream(datasets["B"], args=loader_args, device=device, seed=42 + mp.ORDER_SEED_OFFSET["B"],
                              epoch=0, next_micro=0).take(2)
     parameters = list(model.parameters())
-    totals = torch.zeros(3, dtype=torch.float64)
+    totals = torch.zeros(4, dtype=torch.float64)
     train_gradients, train_tokens = mp.window_gradients(model, parameters, train, device=device,
                                                         precision="fp32", totals=totals)
     val_gradients, val_tokens = mp.window_gradients(model, parameters, val, device=device,
@@ -198,3 +198,28 @@ def test_two_ranks_match_single_process(tmp_path):
         for key in ("loss_a", "loss_b", "train_accuracy", "val_accuracy", "running_train_loss"):
             if row_a[key] != "nan":
                 assert float(row_a[key]) == pytest.approx(float(row_b[key]), rel=1e-4, abs=1e-6)
+
+
+def test_resume_from_checkpoint_without_accuracy_positions(tmp_path):
+    """Checkpoints written before the accuracy-position column still resume exactly."""
+    root = corpus(tmp_path)
+    config = tmp_path / "tiny.json"
+    tiny_config(config)
+    name = "a_as_train_b_as_val"
+    baseline = run(root, config, tmp_path / "baseline", directions=name)
+    resumed = run(root, config, tmp_path / "resumed", max_steps=3, directions=name)
+    path = resumed / f"training_checkpoint_{name}.pt"
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    for rank_state in state["rank_states"]:
+        totals = rank_state["interval"]["totals"]
+        assert torch.equal(totals[2], totals[3]) and torch.equal(totals[6], totals[7])
+        rank_state["interval"]["totals"] = totals[[0, 1, 2, 4, 5, 6]]
+    torch.save(state, path)
+    run(root, config, resumed, resume=True, directions=name)
+    expected, actual = checkpoint(baseline, name), checkpoint(resumed, name)
+    for key, value in expected["model"].items():
+        torch.testing.assert_close(value, actual["model"][key], rtol=0, atol=0)
+    for row_a, row_b in zip(read_csv(baseline / f"optimization_{name}.csv"),
+                            read_csv(resumed / f"optimization_{name}.csv"), strict=True):
+        assert {k: v for k, v in row_a.items() if k not in TIMING} == {
+            k: v for k, v in row_b.items() if k not in TIMING}

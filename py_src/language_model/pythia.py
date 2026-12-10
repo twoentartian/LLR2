@@ -48,9 +48,18 @@ def build_pythia(config=None, *, attention="sdpa"):
     config.use_cache = False
     config._attn_implementation = attention
     model = GPTNeoXForCausalLM(config)
-    # NeoX uses small_init for input/QKV/MLP expansion and final unembedding;
-    # wang_init for attention/MLP residual output projections. This is distinct
-    # from Transformers' default fixed initializer_range=0.02.
+    initialize_neox_(model)
+    return CausalLanguageModel(model)
+
+
+def initialize_neox_(model):
+    """Apply NeoX initialization in place to a GPTNeoXForCausalLM.
+
+    NeoX uses small_init for input/QKV/MLP expansion and final unembedding;
+    wang_init for attention/MLP residual output projections. This is distinct
+    from Transformers' default fixed initializer_range=0.02.
+    """
+    config = model.config
     small_std = math.sqrt(2.0 / (5 * config.hidden_size))
     residual_std = 2.0 / (config.num_hidden_layers * math.sqrt(config.hidden_size))
     with torch.no_grad():
@@ -65,7 +74,15 @@ def build_pythia(config=None, *, attention="sdpa"):
             elif isinstance(module, nn.LayerNorm):
                 nn.init.ones_(module.weight)
                 nn.init.zeros_(module.bias)
-    return CausalLanguageModel(model)
+
+
+def reinitialize_neox(language_model):
+    """MLSetup.reinitialize_model_fn for wrappers holding a GPT-NeoX in ``.model``.
+
+    The generic re_initialize_model would call reset_parameters(), i.e.
+    PyTorch's defaults (N(0, 1) embeddings), not the NeoX initialization.
+    """
+    initialize_neox_(language_model.model)
 
 
 class CausalLanguageModel(nn.Module):

@@ -11,6 +11,90 @@ from py_src.ml_setup_model import ModelType
 from py_src.ml_setup_dataset import DatasetType
 
 
+# ---------------------------------------------------------------------------
+# Language-model optimizer recipes: masked diffusion LM (MDLM) and its AR baseline
+# ---------------------------------------------------------------------------
+# Optimizer and LR-schedule values as published. ``reference`` records the
+# source's own batch, context and budget; it is documentation only, since the
+# TinyStories runs choose their own batch and token budget. Warmup lasts
+# max(warmup_fraction * total, warmup_steps) updates; the LR rises linearly
+# from 0 and then follows ``schedule`` down to ``min_learning_rate``.
+# ``weight_decay_scope``: "all" = every parameter, "matrices" = tensors with
+# ndim >= 2 only (biases and LayerNorm undecayed).
+# tool/pythia_pile/misalignment_pythia.py --recipe reads this same table.
+LANGUAGE_MODEL_RECIPES = {
+    # Nie et al., "Scaling up Masked Diffusion Models on Text" (ICLR 2025),
+    # github.com/ML-GSAI/SMDM pretrain/train_mdm.py: the smallest published
+    # MDMs (Diff_LLaMA_6M: 6 layers, 4 heads, width 256, 6.3M non-embedding
+    # parameters; 19M: 8 layers, width 384). The code's LR 2e-4/2e-5 is used;
+    # the paper's App. B.2 text says 4e-4/4e-5. Warmup is 1% of the steps,
+    # but at least 100. The AR baseline (train_ar.py) uses the same optimizer.
+    # Prabhudesai et al., "Diffusion Beats Autoregressive in Data-Constrained
+    # Settings" (arXiv 2507.15857, Sec. 8) use exactly these values for MDMs of
+    # 7M-2.5B parameters (smallest: 3 layers, width 128) trained up to 800 epochs.
+    "smdm": {
+        "learning_rate": 2e-4, "min_learning_rate": 2e-5, "betas": (0.9, 0.95), "eps": 1e-8,
+        "weight_decay": 0.1, "weight_decay_scope": "all", "schedule": "cosine",
+        "warmup_fraction": 0.01, "warmup_steps": 100, "clip_grad_norm": 1.0,
+        "reference": {"batch_sequences": 256, "sequence_length": 2048, "budget": "IsoFLOP, 6e18-1e20 FLOPs",
+                      "dataset": "SlimPajama", "tokenizer": "Llama-2 (32000)"},
+    },
+    # Sahoo et al., "Simple and Effective Masked Diffusion Language Models"
+    # (NeurIPS 2024), github.com/kuleshov-group/mdlm configs/config.yaml
+    # (OpenWebText): AdamW, constant LR after 2500 linear warmup steps.
+    # Not reproduced here: EMA 0.9999 of the weights and DiT dropout 0.1.
+    "mdlm": {
+        "learning_rate": 3e-4, "min_learning_rate": 3e-4, "betas": (0.9, 0.999), "eps": 1e-8,
+        "weight_decay": 0.0, "weight_decay_scope": "all", "schedule": "constant",
+        "warmup_fraction": 0.0, "warmup_steps": 2500, "clip_grad_norm": 1.0,
+        "reference": {"batch_sequences": 512, "sequence_length": 1024, "steps": 1_000_000,
+                      "dataset": "OpenWebText", "tokenizer": "GPT-2", "model": "DiT 12x768 (small)",
+                      "ema": 0.9999, "dropout": 0.1},
+    },
+    # The repository's Pythia-14M recipe (tool/pythia_pile/README_pile_pythia.md,
+    # following EleutherAI pythia/models/14M/pythia-14m.yml), as used for the
+    # Pythia@TinyStories runs. Using it for the MDLM keeps the optimizer
+    # identical to the AR baseline, as SMDM and Prabhudesai et al. do.
+    "pythia": {
+        "learning_rate": 1e-3, "min_learning_rate": 1e-4, "betas": (0.9, 0.95), "eps": 1e-8,
+        "weight_decay": 0.1, "weight_decay_scope": "matrices", "schedule": "cosine",
+        "warmup_fraction": 0.01, "warmup_steps": 0, "clip_grad_norm": 1.0,
+        "reference": {"batch_sequences": 1024, "sequence_length": 2048, "dataset": "Pile (deduplicated)"},
+    },
+}
+# FastTrainingSetup preset -> recipe for mdlm_14m@tinystories.
+MDLM_PRESET_RECIPES = {0: "smdm", 1: "mdlm", 2: "pythia"}
+# One pass over the TinyStories train split (~544M tokens, ~39 tokens per
+# parameter). Not from a published recipe: no source trains an MDM on it.
+LANGUAGE_MODEL_TINYSTORIES_EPOCHS = 1
+
+
+def language_model_optimizer_scheduler(model, recipe, total_steps):
+    """AdamW plus a per-update LambdaLR for one LANGUAGE_MODEL_RECIPES entry."""
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    if recipe["weight_decay_scope"] == "all":
+        groups = [{"params": parameters, "weight_decay": recipe["weight_decay"]}]
+    elif recipe["weight_decay_scope"] == "matrices":
+        groups = [{"params": [p for p in parameters if p.ndim >= 2], "weight_decay": recipe["weight_decay"]},
+                  {"params": [p for p in parameters if p.ndim < 2], "weight_decay": 0.0}]
+    else:
+        raise ValueError(f"unknown weight_decay_scope {recipe['weight_decay_scope']!r}")
+    peak, minimum = recipe["learning_rate"], recipe["min_learning_rate"]
+    optimizer = torch.optim.AdamW(groups, lr=peak, betas=recipe["betas"], eps=recipe["eps"])
+    total_steps = max(1, int(total_steps))
+    warmup = min(total_steps - 1, max(int(recipe["warmup_fraction"] * total_steps), recipe["warmup_steps"]))
+
+    def factor(step):
+        if step < warmup:
+            return step / warmup
+        if recipe["schedule"] == "constant":
+            return 1.0
+        progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
+        return (minimum + (peak - minimum) * 0.5 * (1 + math.cos(math.pi * progress))) / peak
+
+    return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
 class FastTrainingSetup:
     @staticmethod
     def get_optimizer_lr_scheduler_epoch(
@@ -20,7 +104,10 @@ class FastTrainingSetup:
         override_dataset=None,
         override_batch_size=None,
         override_steps_per_epoch=None,
+        override_epochs=None,
     ):
+        """``override_epochs`` sets the schedule length of the language-model
+        presets (other presets keep their own epoch count)."""
         err = NotImplementedError(
             f"no preset for {arg_ml_setup.model_type} @ {arg_ml_setup.dataset_type} preset={preset}"
         )
@@ -437,6 +524,21 @@ class FastTrainingSetup:
                 return optimizer, scheduler, epochs
             else:
                 raise err
+
+        elif mt in (ModelType.mdlm_14m, ModelType.pythia_14m):
+            # Gradient clipping (recipe["clip_grad_norm"]) is the ml_setup's
+            # max_grad_norm; preset 0 SMDM, 1 MDLM, 2 Pythia for the MDLM.
+            if dt != DatasetType.tinystories:
+                raise err
+            if mt == ModelType.mdlm_14m and preset in MDLM_PRESET_RECIPES:
+                recipe = LANGUAGE_MODEL_RECIPES[MDLM_PRESET_RECIPES[preset]]
+            elif mt == ModelType.pythia_14m and preset == 0:
+                recipe = LANGUAGE_MODEL_RECIPES["pythia"]
+            else:
+                raise err
+            epochs = LANGUAGE_MODEL_TINYSTORIES_EPOCHS if override_epochs is None else int(override_epochs)
+            optimizer, scheduler = language_model_optimizer_scheduler(model, recipe, epochs * steps_per_epoch)
+            return optimizer, scheduler, epochs
 
         elif mt == ModelType.transformer_for_grokking:
             if dt in (DatasetType.arithmetic_addition, DatasetType.arithmetic_cubepoly, DatasetType.arithmetic_cube2):

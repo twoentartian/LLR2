@@ -17,4 +17,7 @@ class StepOutput:
     sample_count: int
     correct_count: Optional[int] = None
     optimizer_was_run: bool = False
+    # Positions scored for accuracy when they differ from sample_count (e.g.
+    # only the masked tokens of a masked diffusion LM); None = sample_count.
+    accuracy_count: Optional[int] = None
     extra: dict = field(default_factory=dict)

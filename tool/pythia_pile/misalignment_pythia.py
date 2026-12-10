@@ -26,6 +26,16 @@ A training checkpoint is written after every evaluation point and when a stop
 is requested (SIGUSR1/SIGTERM or ``--max-steps``); ``--resume`` continues an
 interrupted orientation exactly and skips finished ones.
 
+``--model mdlm_14m`` trains the masked diffusion LM of
+``py_src/language_model/mdlm.py`` instead: the same Pythia-14M network and
+initialization with bidirectional attention and a ``[MASK]`` token. Its loss
+is the masked-diffusion ELBO per real token and its accuracy is the top-1
+accuracy of the masked tokens. Every evaluation position i gets the same fixed
+masking draw i in both partitions and at every evaluation point. ``--recipe``
+selects an optimizer recipe of ``py_src/complete_ml_setup.py``
+(``LANGUAGE_MODEL_RECIPES``; default ``smdm`` for the MDLM). Explicit
+optimizer flags override the recipe.
+
 Example: torchrun --standalone --nproc_per_node=4 tool/pythia_pile/misalignment_pythia.py \
     --data /path/to/ab_seed42 --output /path/to/run
 """
@@ -57,6 +67,9 @@ from torch.utils.data import DataLoader, Subset
 from misalignment.gradient_combination import NormalizedGradientCombiner
 from misalignment.gradient_geometry import GRADIENT_GEOMETRY_FIELDS, GradientGeometryAccumulator
 from py_src import distributed
+from py_src.language_model.mdlm import (
+    MASKING_EPS, PYTHIA_MASK_TOKEN_ID, build_mdlm, evaluation_noise, training_noise,
+)
 from py_src.language_model.pile import ExactTokenBatchSampler, PileTokenDataset
 from py_src.language_model.pythia import build_pythia
 from py_src.model_opti_save_load import save_model_state
@@ -64,8 +77,23 @@ from train_pythia import amp_context, atomic_json, restore_rng, rng_state, sched
 
 LOGGER = logging.getLogger("misalignment_pythia")
 CHECKPOINT_VERSION = 1
-MODEL_TYPE = "pythia_14m"
+MODEL_TYPE = "pythia_14m"  # set from --model in train()
+MODELS = ("pythia_14m", "mdlm_14m")
 DATASET_TYPE = "pile_deduped"
+# Pythia recipe, the defaults of --model pythia_14m. Equal to
+# LANGUAGE_MODEL_RECIPES["pythia"] in py_src/complete_ml_setup.py (checked by
+# the tests); kept here so Pythia runs do not import the ml_setup package.
+PYTHIA_OPTIMIZER_DEFAULTS = {
+    "learning_rate": 1e-3, "min_learning_rate": 1e-4, "warmup_fraction": 0.01, "warmup_steps": 0,
+    "weight_decay": 0.1, "weight_decay_scope": "matrices", "beta2": 0.95, "clip_grad_norm": 1.0,
+}
+OPTIMIZER_OPTIONS = tuple(PYTHIA_OPTIMIZER_DEFAULTS)
+# Evaluation masking draws (MDLM) use --eval-seed plus this offset.
+EVAL_NOISE_SEED_OFFSET = 7_000_003
+# Training masks (MDLM) come from a dedicated per-rank generator seeded with
+# --seed + offset + rank and saved in the training checkpoint, so they do not
+# depend on other consumers of the global RNG (e.g. DataLoader iterators).
+TRAIN_NOISE_SEED_OFFSET = 9_000_011
 DIRECTIONS = {"a_as_train_b_as_val": ("A", "B"), "b_as_train_a_as_val": ("B", "A")}
 # Each partition's training order depends on its own seed offset and epoch,
 # never on its train/val role, as in misalignment_measurement_2.py.
@@ -164,19 +192,44 @@ class PartitionStream:
         self.iterator = None
 
 
-def window_gradients(model, parameters, window, *, device, precision, totals):
-    """Local sum-NLL gradients of one rank's microbatches at fixed parameters."""
+def model_outputs(model, inputs, labels, noise=None):
+    """(NLL sum, correct predictions, positions scored for accuracy).
+
+    Pythia scores every target token; the MDLM returns its masked-token
+    count as the third value. ``noise`` fixes the MDLM's masking draw.
+    """
+    output = model(inputs, labels) if noise is None else model(inputs, labels, noise=noise)
+    if len(output) == 3:
+        return output
+    loss, correct = output
+    return loss, correct, labels.ne(-100).sum()
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else float("nan")
+
+
+def window_gradients(model, parameters, window, *, device, precision, totals, noise_generator=None):
+    """Local sum-NLL gradients of one rank's microbatches at fixed parameters.
+
+    ``totals``: NLL sum, correct predictions, target tokens, accuracy positions.
+    ``noise_generator`` draws the MDLM's masking (None for Pythia).
+    """
     for parameter in parameters:
         parameter.grad = None
     local_tokens = 0
     for batch in window:
         local_tokens += int(batch["labels"].ne(-100).sum())
         inputs, labels = (batch[key].to(device, non_blocking=True) for key in ("input_ids", "labels"))
+        noise = None
+        if noise_generator is not None:
+            noise = training_noise(inputs.shape, generator=noise_generator, device=device)
         with amp_context(device, precision):
-            loss, correct = model(inputs, labels)
+            loss, correct, scored = model_outputs(model, inputs, labels, noise)
         loss.backward()
         totals[0] += loss.detach().to(torch.float64)
         totals[1] += correct.to(torch.float64)
+        totals[3] += scored.to(torch.float64)
     totals[2] += local_tokens
     gradients = [p.grad if p.grad is not None else torch.zeros_like(p) for p in parameters]
     for parameter in parameters:
@@ -203,18 +256,23 @@ def load_eval_subset(dataset, *, sequences, seed, args, device):
 def evaluate_cached(model, cached, *, device, precision, batch_size):
     was_training = model.training
     model.eval()
-    totals = torch.zeros(3, device=device, dtype=torch.float64)
+    totals = torch.zeros(4, device=device, dtype=torch.float64)
     if cached is not None:
         for start in range(0, len(cached["labels"]), batch_size):
             inputs = cached["input_ids"][start:start + batch_size]
             labels = cached["labels"][start:start + batch_size]
+            noise = None
+            if "noise_probability" in cached:
+                noise = (cached["noise_probability"][start:start + batch_size],
+                         cached["noise_draw"][start:start + batch_size])
             with amp_context(device, precision):
-                loss, correct = model(inputs, labels)
-            totals += torch.stack((loss.detach(), correct, labels.ne(-100).sum())).to(torch.float64)
+                loss, correct, scored = model_outputs(model, inputs, labels, noise)
+            totals += torch.stack((loss.detach(), correct, labels.ne(-100).sum(), scored)).to(torch.float64)
     distributed.sum_tensor(totals)
     model.train(was_training)
-    nll, correct, tokens = totals.cpu().tolist()
-    return {"loss": nll / tokens, "accuracy": correct / tokens, "target_tokens": int(tokens)}
+    nll, correct, tokens, scored = totals.cpu().tolist()
+    return {"loss": nll / tokens, "accuracy": correct / scored if scored else float("nan"),
+            "target_tokens": int(tokens), "accuracy_tokens": int(scored)}
 
 
 class GapCheckpoints:
@@ -318,11 +376,14 @@ def record_weight_variance(model, path, step):
     append_csv(path, ("step", *names), [{"step": step, **{n: f"{v:.3E}" for n, v in zip(names, variances)}}])
 
 
-def save_training_checkpoint(path, raw_model, optimizer, *, progress, identity, device, interval):
+def save_training_checkpoint(path, raw_model, optimizer, *, progress, identity, device, interval,
+                             noise_generator=None):
     # Per rank: RNG plus the partial evaluation interval (local running loss
     # sums and the device-side gradient-geometry sums), so a resumed interval
     # reports the same averages as an uninterrupted one.
     state = {"rng": rng_state(device), "interval": {key: value.cpu() for key, value in interval.items()}}
+    if noise_generator is not None:
+        state["noise_rng"] = noise_generator.get_state()
     if distributed.enabled():
         states = [None] * distributed.world_size()
         torch.distributed.all_gather_object(states, state)
@@ -344,12 +405,43 @@ def save_training_checkpoint(path, raw_model, optimizer, *, progress, identity, 
 
 
 def build_optimizer(raw_model, args):
-    decay = [p for p in raw_model.parameters() if p.ndim >= 2]
-    no_decay = [p for p in raw_model.parameters() if p.ndim < 2]
-    return torch.optim.AdamW(
-        [{"params": decay, "weight_decay": args.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=args.learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=False,
-    )
+    scope = getattr(args, "weight_decay_scope", "matrices")
+    if scope == "all":
+        groups = [{"params": list(raw_model.parameters()), "weight_decay": args.weight_decay}]
+    else:
+        groups = [{"params": [p for p in raw_model.parameters() if p.ndim >= 2], "weight_decay": args.weight_decay},
+                  {"params": [p for p in raw_model.parameters() if p.ndim < 2], "weight_decay": 0.0}]
+    return torch.optim.AdamW(groups, lr=args.learning_rate, betas=(0.9, getattr(args, "beta2", 0.95)),
+                             eps=1e-8, fused=False)
+
+
+def warmup_fraction(args, budget):
+    """Warmup of max(warmup_fraction * budget, warmup_steps full steps) in tokens."""
+    step_tokens = args.micro_batch_size * distributed.world_size() * args.gradient_accumulation * args.sequence_length
+    step_warmup = (args.warmup_steps or 0) * step_tokens
+    if step_warmup <= args.warmup_fraction * budget:
+        return args.warmup_fraction
+    return min(step_warmup / budget, 0.999)
+
+
+def resolve_optimizer_options(args):
+    """Fill unset optimizer flags from the model's recipe; explicit flags win."""
+    if args.model == "pythia_14m":
+        if args.recipe not in (None, "pythia"):
+            raise ValueError("--model pythia_14m uses the Pythia recipe")
+        args.recipe = "pythia"
+        recipe = PYTHIA_OPTIMIZER_DEFAULTS
+    else:
+        from py_src.complete_ml_setup import LANGUAGE_MODEL_RECIPES
+
+        args.recipe = args.recipe or "smdm"
+        source = LANGUAGE_MODEL_RECIPES[args.recipe]
+        recipe = {**{key: source[key] for key in OPTIMIZER_OPTIONS if key in source}, "beta2": source["betas"][1]}
+        if source["betas"][0] != 0.9 or source["eps"] != 1e-8:
+            raise ValueError(f"recipe {args.recipe!r} needs beta1 0.9 and eps 1e-8")
+    for key in OPTIMIZER_OPTIONS:
+        if getattr(args, key) is None:
+            setattr(args, key, recipe[key])
 
 
 def run_direction(name, *, args, identity, raw_model, model, initial_state, eval_sets, datasets, device):
@@ -369,6 +461,7 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
         "summary": output / f"summary_{name}.json",
     }
     budget = min(train_dataset.target_tokens * args.epochs, args.max_tokens or train_dataset.target_tokens * args.epochs)
+    warmup = warmup_fraction(args, budget)
     seed_everything(args.seed)
     raw_model.load_state_dict(initial_state, strict=True)
     optimizer = build_optimizer(raw_model, args)
@@ -402,6 +495,12 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
     parameters = [p for p in raw_model.parameters() if p.requires_grad]
     parameter_names = [n for n, p in raw_model.named_parameters() if p.requires_grad]
     combiner = NormalizedGradientCombiner(parameters, enabled=args.compile and device.type == "cuda")
+    noise_generator = None
+    if args.model == "mdlm_14m":
+        noise_generator = torch.Generator(device=device)
+        noise_generator.manual_seed(args.seed + TRAIN_NOISE_SEED_OFFSET + distributed.rank())
+        if rank_state is not None:
+            noise_generator.set_state(rank_state["noise_rng"])
     weights = {"train_gradient_weight": args.train_gradient_weight, "val_gradient_weight": args.val_gradient_weight}
     train_stream = PartitionStream(
         train_dataset, args=args, device=device, seed=args.seed + ORDER_SEED_OFFSET[train_name],
@@ -458,11 +557,17 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             )
         record_weight_variance(raw_model, paths["variance"], progress["step"])
 
-    # interval_totals columns: train nll/correct/tokens, val nll/correct/tokens.
-    interval_totals = torch.zeros(6, device=device, dtype=torch.float64)
+    # interval_totals columns: train nll/correct/tokens/accuracy positions,
+    # then the same for val.
+    interval_totals = torch.zeros(8, device=device, dtype=torch.float64)
     geometry = GradientGeometryAccumulator(parameter_names, GRADIENT_GEOMETRY_FIELDS, device)
     if rank_state is not None:
-        interval_totals.copy_(rank_state["interval"]["totals"])
+        saved = rank_state["interval"]["totals"]
+        if saved.numel() == 6:
+            # Checkpoints before the accuracy-position column: Pythia scores
+            # every target token, so accuracy positions equal tokens.
+            saved = saved[[0, 1, 2, 2, 3, 4, 5, 5]]
+        interval_totals.copy_(saved)
         geometry.sums.copy_(rank_state["interval"]["geometry_sums"])
         geometry.counts.copy_(rank_state["interval"]["geometry_counts"])
 
@@ -470,6 +575,7 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
         save_training_checkpoint(
             paths["checkpoint"], raw_model, optimizer, progress=progress.copy(), identity=identity, device=device,
             interval={"totals": interval_totals, "geometry_sums": geometry.sums, "geometry_counts": geometry.counts},
+            noise_generator=noise_generator,
         )
 
     if not resumed:
@@ -477,9 +583,10 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                    ("running_train_loss", "running_val_loss", "running_train_accuracy", "running_val_accuracy")}
         write_evaluation(evaluation_row(running, [], float("nan")), [])
         checkpoint()
-    LOGGER.info("%s: train=%s val=%s; train target tokens=%d; weights train=%g val=%g", name, train_name,
-                val_name, budget, args.train_gradient_weight, args.val_gradient_weight)
-    log_totals = torch.zeros(6, device=device, dtype=torch.float64)
+    LOGGER.info("%s: train=%s val=%s; train target tokens=%d; weights train=%g val=%g; warmup=%.4g of the "
+                "budget", name, train_name, val_name, budget, args.train_gradient_weight, args.val_gradient_weight,
+                warmup)
+    log_totals = torch.zeros(8, device=device, dtype=torch.float64)
     log_start = interval_start = time.monotonic()
     if args.max_steps is not None and progress["step"] >= args.max_steps and progress["train_tokens"] < budget:
         LOGGER.info("%s already at --max-steps %d", name, args.max_steps)
@@ -491,11 +598,13 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             if not train_window:
                 break
             val_window = val_stream.take(len(train_window))
-            step_totals = torch.zeros(6, device=device, dtype=torch.float64)
+            step_totals = torch.zeros(8, device=device, dtype=torch.float64)
             train_gradients, train_local = window_gradients(
-                model, parameters, train_window, device=device, precision=args.precision, totals=step_totals[:3])
+                model, parameters, train_window, device=device, precision=args.precision, totals=step_totals[:4],
+                noise_generator=noise_generator)
             val_gradients, val_local = window_gradients(
-                model, parameters, val_window, device=device, precision=args.precision, totals=step_totals[3:])
+                model, parameters, val_window, device=device, precision=args.precision, totals=step_totals[4:],
+                noise_generator=noise_generator)
             counts = torch.tensor([train_local, val_local], dtype=torch.int64, device=device)
             distributed.sum_tensor(counts)
             train_tokens, val_tokens = (int(value) for value in counts.tolist())
@@ -506,7 +615,7 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                 distributed.reduce_gradients(gradients, average=False)
                 torch._foreach_div_(gradients, float(tokens))
             lr = scheduled_lr(progress["train_tokens"] + train_tokens, budget, peak=args.learning_rate,
-                              minimum=args.min_learning_rate, warmup_fraction=args.warmup_fraction)
+                              minimum=args.min_learning_rate, warmup_fraction=warmup)
             for group in optimizer.param_groups:
                 group["lr"] = lr
             combined, stats = combiner(train_gradients, val_gradients, train_weight=args.train_gradient_weight,
@@ -536,9 +645,9 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                 elapsed = max(time.monotonic() - log_start, 1e-9)
                 log_row = {
                     "step": progress["step"], "train_target_tokens": progress["train_tokens"],
-                    "train_nll": values[0] / values[2], "train_accuracy": values[1] / values[2],
-                    "val_nll": values[3] / values[5], "val_accuracy": values[4] / values[5],
-                    "learning_rate": lr, "tokens_per_second": (values[2] + values[5]) / elapsed,
+                    "train_nll": values[0] / values[2], "train_accuracy": ratio(values[1], values[3]),
+                    "val_nll": values[4] / values[6], "val_accuracy": ratio(values[5], values[7]),
+                    "learning_rate": lr, "tokens_per_second": (values[2] + values[6]) / elapsed,
                 }
                 if distributed.is_main():
                     append_csv(paths["train_log"], TRAIN_LOG_FIELDS, [log_row])
@@ -556,11 +665,12 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                 distributed.sum_tensor(interval_totals)
                 values = interval_totals.cpu().tolist()
                 running = {
-                    "running_train_loss": values[0] / values[2], "running_val_loss": values[3] / values[5],
-                    "running_train_accuracy": values[1] / values[2], "running_val_accuracy": values[4] / values[5],
+                    "running_train_loss": values[0] / values[2], "running_val_loss": values[4] / values[6],
+                    "running_train_accuracy": ratio(values[1], values[3]),
+                    "running_val_accuracy": ratio(values[5], values[7]),
                 }
                 stats_rows = geometry.averages()
-                row = evaluation_row(running, stats_rows, (values[2] + values[5]) / max(pause - interval_start, 1e-9))
+                row = evaluation_row(running, stats_rows, (values[2] + values[6]) / max(pause - interval_start, 1e-9))
                 write_evaluation(row, stats_rows)
                 tracker.observe(row)
                 interval_totals.zero_()
@@ -593,6 +703,8 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             "final": {key: float(value) for key, value in last.items()},
             "gap_checkpoints": tracker.selection(),
             "gradient_combination": combiner.runtime_info(),
+            "model": args.model,
+            "warmup_fraction_of_budget": warmup,
             "files": {key: path.name for key, path in paths.items() if key != "checkpoint"},
         }
         atomic_json(paths["summary"], summary)
@@ -612,11 +724,24 @@ def parser():
     result.add_argument("--max-tokens", type=int, help="Train-partition target-token cap per orientation")
     result.add_argument("--micro-batch-size", type=int, default=16, help="Sequences per GPU per partition")
     result.add_argument("--gradient-accumulation", type=int, default=16)
-    result.add_argument("--learning-rate", type=float, default=1e-3)
-    result.add_argument("--min-learning-rate", type=float, default=1e-4)
-    result.add_argument("--warmup-fraction", type=float, default=0.01)
-    result.add_argument("--weight-decay", type=float, default=0.1)
-    result.add_argument("--clip-grad-norm", type=float, default=1.0)
+    result.add_argument("--model", choices=MODELS, default="pythia_14m",
+                        help="pythia_14m (autoregressive) or mdlm_14m (masked diffusion, same backbone)")
+    result.add_argument("--recipe", choices=("smdm", "mdlm", "pythia"),
+                        help="optimizer recipe from py_src/complete_ml_setup.py LANGUAGE_MODEL_RECIPES "
+                             "(default: pythia for pythia_14m, smdm for mdlm_14m); explicit flags below override it")
+    result.add_argument("--mask-token-id", type=int,
+                        help=f"mdlm_14m [MASK] id; default {PYTHIA_MASK_TOKEN_ID}, the first unused Pythia slot")
+    # Defaults (None) come from the recipe; Pythia's are PYTHIA_OPTIMIZER_DEFAULTS.
+    result.add_argument("--learning-rate", type=float, help="peak LR (Pythia 1e-3)")
+    result.add_argument("--min-learning-rate", type=float, help="final cosine LR (Pythia 1e-4)")
+    result.add_argument("--warmup-fraction", type=float, help="warmup share of the token budget (Pythia 0.01)")
+    result.add_argument("--warmup-steps", type=int,
+                        help="minimum warmup in optimizer steps; warmup is the longer of the two (Pythia 0)")
+    result.add_argument("--weight-decay", type=float, help="AdamW weight decay (Pythia 0.1)")
+    result.add_argument("--weight-decay-scope", choices=("matrices", "all"),
+                        help="decay only ndim>=2 tensors or every parameter (Pythia matrices)")
+    result.add_argument("--beta2", type=float, help="AdamW beta2 (Pythia 0.95); beta1 is 0.9")
+    result.add_argument("--clip-grad-norm", type=float, help="gradient-norm clip (Pythia 1.0)")
     result.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     result.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     result.add_argument("--attention", choices=("sdpa", "eager"), default="sdpa")
@@ -635,9 +760,32 @@ def parser():
     return result
 
 
+def check_mask_token(datasets, mask_token_id, vocabulary_size, *, scan_limit=2_000_000_000):
+    """Refuse a [MASK] id that real data can contain.
+
+    Partitions of up to ``scan_limit`` tokens are scanned in full; larger ones
+    (the Pile) rely on the manifest's tokenizer size when it records one.
+    """
+    if not 0 <= mask_token_id < vocabulary_size:
+        raise ValueError(f"--mask-token-id {mask_token_id} is outside the model vocabulary {vocabulary_size}")
+    for dataset in datasets.values():
+        tokenizer_size = dataset.manifest.get("tokenizer_vocabulary")
+        if tokenizer_size is not None and mask_token_id < tokenizer_size:
+            raise ValueError(f"--mask-token-id {mask_token_id} is a real token of the {tokenizer_size}-token tokenizer")
+        for path, tokens, _, _ in dataset.segments:
+            if tokens > scan_limit:
+                continue
+            data = np.memmap(path, dtype="<u2", mode="r", shape=(tokens,))
+            for start in range(0, tokens, 1 << 26):
+                if bool((data[start:start + (1 << 26)] == mask_token_id).any()):
+                    raise ValueError(f"token {mask_token_id} occurs in {path}; choose a free --mask-token-id")
+
+
 def train(args):
-    global STOP_REQUESTED
+    global STOP_REQUESTED, MODEL_TYPE
     STOP_REQUESTED = False
+    resolve_optimizer_options(args)
+    MODEL_TYPE = args.model
     for name in ("sequence_length", "epochs", "micro_batch_size", "gradient_accumulation", "eval_interval",
                  "eval_sequences", "eval_batch_size", "gap_top_k", "log_interval"):
         if getattr(args, name) <= 0:
@@ -648,6 +796,10 @@ def train(args):
             raise ValueError(f"{name} must be finite and non-negative")
     if args.workers < 0 or args.seed < 0 or args.weight_decay < 0 or args.clip_grad_norm <= 0:
         raise ValueError("Invalid worker count, seed, weight decay, or clipping norm")
+    if args.warmup_steps < 0 or not 0 <= args.beta2 < 1:
+        raise ValueError("Invalid warmup steps or beta2")
+    if args.model != "mdlm_14m" and args.mask_token_id is not None:
+        raise ValueError("--mask-token-id is only used by --model mdlm_14m")
     if not 0 <= args.warmup_fraction < 1 or not 0 <= args.min_learning_rate <= args.learning_rate:
         raise ValueError("Invalid learning-rate schedule")
     if (args.max_tokens is not None and args.max_tokens <= 0) or (args.max_steps is not None and args.max_steps <= 0):
@@ -672,10 +824,17 @@ def train(args):
         from transformers import GPTNeoXConfig
 
         config = GPTNeoXConfig.from_json_file(str(args.model_config))
-    raw_model = build_pythia(config, attention=args.attention).to(device)
+    if args.model == "mdlm_14m":
+        # Same seeded construction as build_pythia, hence the same initial weights.
+        mask_token_id = PYTHIA_MASK_TOKEN_ID if args.mask_token_id is None else args.mask_token_id
+        raw_model = build_mdlm(config, attention=args.attention, mask_token_id=mask_token_id).to(device)
+    else:
+        raw_model = build_pythia(config, attention=args.attention).to(device)
     config = raw_model.model.config
     if config.vocab_size != datasets["A"].manifest["vocabulary_size"]:
         raise ValueError("Model and prepared dataset vocabulary sizes differ")
+    if args.model == "mdlm_14m":
+        check_mask_token(datasets, raw_model.mask_token_id, config.vocab_size)
     if args.sequence_length > config.max_position_embeddings:
         raise ValueError("Sequence length exceeds the architecture's context limit")
     initial_state = {name: value.detach().clone() for name, value in raw_model.state_dict().items()}
@@ -706,6 +865,14 @@ def train(args):
         "model_config": json.loads(config.to_json_string(use_diff=False)),
         "initialization": "NeoX small_init + wang_init residual projections",
     }
+    extra_identity = {key: getattr(args, key) for key in ("warmup_steps", "weight_decay_scope", "beta2")}
+    if args.model != "pythia_14m" or any(value != PYTHIA_OPTIMIZER_DEFAULTS[key]
+                                         for key, value in extra_identity.items()):
+        # Absent for default Pythia runs, so their earlier identities still match.
+        identity.update(extra_identity, model=args.model, recipe=args.recipe)
+    if args.model == "mdlm_14m":
+        identity.update(mask_token_id=raw_model.mask_token_id, masking_eps=raw_model.eps,
+                        objective_loss="masked diffusion ELBO: sum_masked CE / p, per real token; p ~ U[eps, 1]")
     problem = None
     if distributed.is_main():
         info = args.output / "info.json"
@@ -726,6 +893,16 @@ def train(args):
                 "partition_tokens": {name: dataset.target_tokens for name, dataset in datasets.items()},
                 "evaluation": "fixed random subsets of each partition (training data of one side, "
                               "ascended data of the other); not held-out data",
+                "model": args.model,
+                "optimizer": {key: getattr(args, key) for key in ("recipe", *OPTIMIZER_OPTIONS)},
+                **({"mdlm": {
+                    "loss": "masked diffusion ELBO per real token (CE of masked tokens / p, p ~ U[eps, 1])",
+                    "accuracy": "top-1 accuracy over masked tokens only",
+                    "training_masking": "antithetic p over each micro-batch, i.i.d. token masks; dedicated "
+                                        "per-rank generator seeded with seed + %d + rank" % TRAIN_NOISE_SEED_OFFSET,
+                    "evaluation_masking": "fixed draw i for evaluation position i, same in A and B",
+                    "evaluation_noise_seed": args.eval_seed + EVAL_NOISE_SEED_OFFSET,
+                }} if args.model == "mdlm_14m" else {}),
                 "csv_convention": "loss_a/train_accuracy = train partition, loss_b/val_accuracy = val partition",
             })
             (args.output / "command.txt").write_text(" ".join([sys.executable, *sys.argv]) + "\n")
@@ -742,15 +919,27 @@ def train(args):
     for signum in (signal.SIGTERM, getattr(signal, "SIGUSR1", signal.SIGTERM)):
         signal.signal(signum, request_stop)
     try:
-        eval_sets = {}
+        eval_sets, eval_sizes = {}, {}
         for name, dataset in datasets.items():
             indices, eval_sets[name] = load_eval_subset(
                 dataset, sequences=args.eval_sequences, seed=args.eval_seed + EVAL_SEED_OFFSET[name],
                 args=args, device=device)
             if distributed.is_main():
                 np.save(args.output / f"eval_indices_{name}.npy", indices)
-        LOGGER.info("Pythia parameters=%d; partitions A=%d B=%d target tokens; effective sequences per partition=%d; "
-                    "eval sequences per partition=%d every %d steps", sum(p.numel() for p in raw_model.parameters()),
+            eval_sizes[name] = len(indices)
+        if args.model == "mdlm_14m":
+            # Position i of either evaluation set gets masking draw i; each
+            # rank keeps the positions of its shard (indices[rank::world]).
+            probability, draw = evaluation_noise(max(eval_sizes.values()), args.sequence_length,
+                                                 seed=args.eval_seed + EVAL_NOISE_SEED_OFFSET, eps=MASKING_EPS)
+            for name, cached in eval_sets.items():
+                if cached is not None:
+                    shard = slice(distributed.rank(), eval_sizes[name], distributed.world_size())
+                    cached["noise_probability"] = probability[shard].to(device)
+                    cached["noise_draw"] = draw[shard].to(device)
+        LOGGER.info("%s parameters=%d; partitions A=%d B=%d target tokens; effective sequences per partition=%d; "
+                    "eval sequences per partition=%d every %d steps", args.model,
+                    sum(p.numel() for p in raw_model.parameters()),
                     datasets["A"].target_tokens, datasets["B"].target_tokens,
                     args.micro_batch_size * distributed.world_size() * args.gradient_accumulation,
                     args.eval_sequences, args.eval_interval)
@@ -769,6 +958,7 @@ def train(args):
         if distributed.is_main():
             atomic_json(args.output / "summary.json", {
                 "objective": "normalized_two_sided",
+                "model": args.model,
                 "run_order": list(runs),
                 "final_absolute_accuracy_gap": {name: run["final"]["abs_accuracy_gap"] for name, run in runs.items()},
                 "final_absolute_loss_gap": {name: run["final"]["abs_loss_gap"] for name, run in runs.items()},

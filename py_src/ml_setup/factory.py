@@ -354,6 +354,12 @@ def _build(mt: ModelType, dt, preset: int, device, *, use_dali: bool = False, da
             return pythia14m_tinystories()
         raise _nie(mt, dt)
 
+    elif mt == ModelType.mdlm_14m:
+        from .mdlm import mdlm14m_tinystories
+        if _default or dt == DatasetType.tinystories:
+            return mdlm14m_tinystories()
+        raise _nie(mt, dt)
+
     elif mt == ModelType.transformer_for_grokking:
         from .grokking import (
             arithmetic_addition_grokking,

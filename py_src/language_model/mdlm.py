@@ -117,7 +117,7 @@ class MaskedDiffusionLanguageModel(nn.Module):
                            position_embeddings=position_embeddings)
             # transformers < 5.x returns a tuple, newer versions the tensor.
             hidden = hidden[0] if isinstance(hidden, tuple) else hidden
-        return self.model.embed_out(neox.final_layer_norm(hidden))
+        return self.model.get_output_embeddings()(neox.final_layer_norm(hidden))
 
     def logits(self, input_ids, valid):
         # Hide padding keys. A row with no real token (sampler padding) keeps

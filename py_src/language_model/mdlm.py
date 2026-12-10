@@ -114,7 +114,9 @@ class MaskedDiffusionLanguageModel(nn.Module):
                 ~attention_mask, torch.finfo(hidden.dtype).min)
         for layer in neox.layers:
             hidden = layer(hidden, attention_mask=attention_mask, position_ids=positions,
-                           position_embeddings=position_embeddings)[0]
+                           position_embeddings=position_embeddings)
+            # transformers < 5.x returns a tuple, newer versions the tensor.
+            hidden = hidden[0] if isinstance(hidden, tuple) else hidden
         return self.model.embed_out(neox.final_layer_norm(hidden))
 
     def logits(self, input_ids, valid):

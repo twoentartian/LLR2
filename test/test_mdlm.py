@@ -223,7 +223,7 @@ def test_misalignment_runs_both_directions_with_fixed_evaluation_masks(tmp_path)
     config = tmp_path / "tiny.json"
     tiny_mdlm_config(config)
     output = tmp_path / "run"
-    run(root, config, output)
+    run(root, config, output, extra=("--low-mask-rate", "0.5"))
     summary = json.loads((output / "summary.json").read_text())
     info = json.loads((output / "info.json").read_text())
     assert summary["model"] == info["model"] == "mdlm_14m"
@@ -231,9 +231,15 @@ def test_misalignment_runs_both_directions_with_fixed_evaluation_masks(tmp_path)
     assert info["optimizer"]["learning_rate"] == 2e-4 and info["optimizer"]["weight_decay_scope"] == "all"
     first = read_csv(output / "optimization_a_as_train_b_as_val.csv")
     second = read_csv(output / "optimization_b_as_train_a_as_val.csv")
+    assert info["identity"]["low_mask_rate"] == 0.5
     for row in first + second:
-        for key in ("train_accuracy", "val_accuracy"):
+        for key in ("train_accuracy", "val_accuracy", "low_rate_train_accuracy", "low_rate_val_accuracy"):
             assert 0 <= float(row[key]) <= 1
+        assert float(row["low_mask_rate"]) == 0.5
+        assert float(row["low_rate_accuracy_gap"]) == pytest.approx(
+            abs(float(row["low_rate_train_accuracy"]) - float(row["low_rate_val_accuracy"])))
+    assert first[0]["low_rate_train_accuracy"] == second[0]["low_rate_val_accuracy"]
+    assert set(summary["final_low_rate_accuracy_gap"]) == set(mp.DIRECTIONS)
     # Same initial weights and the same masking per evaluation position:
     # step 0 scores A and B identically in both orientations.
     assert first[0]["loss_a"] == second[0]["loss_b"] and first[0]["loss_b"] == second[0]["loss_a"]
@@ -269,11 +275,13 @@ def test_evaluation_masks_do_not_depend_on_world_size(tmp_path):
     config = tmp_path / "tiny.json"
     tiny_mdlm_config(config)
     single, parallel = tmp_path / "single", tmp_path / "parallel"
-    run(root, config, single, max_steps=1, directions="a_as_train_b_as_val")
-    run(root, config, parallel, world=2, max_steps=1, directions="a_as_train_b_as_val")
+    low = ("--low-mask-rate", "0.5")
+    run(root, config, single, max_steps=1, directions="a_as_train_b_as_val", extra=low)
+    run(root, config, parallel, world=2, max_steps=1, directions="a_as_train_b_as_val", extra=low)
     first = read_csv(single / "optimization_a_as_train_b_as_val.csv")[0]
     second = read_csv(parallel / "optimization_a_as_train_b_as_val.csv")[0]
-    for key in ("loss_a", "loss_b", "train_accuracy", "val_accuracy"):
+    for key in ("loss_a", "loss_b", "train_accuracy", "val_accuracy",
+                "low_rate_train_accuracy", "low_rate_val_accuracy"):
         assert float(first[key]) == pytest.approx(float(second[key]), rel=1e-5)
 
 
@@ -287,3 +295,22 @@ def test_mask_token_present_in_data_is_refused(tmp_path):
          "--sequence-length", "5", "--cpu", "--precision", "fp32", "--no-compile"],
         cwd=REPO, capture_output=True, text=True, timeout=300, check=False)
     assert result.returncode != 0 and "occurs in" in result.stderr
+
+
+def test_low_mask_rate_defaults_and_can_be_disabled(tmp_path):
+    root = corpus(tmp_path)
+    config = tmp_path / "tiny.json"
+    tiny_mdlm_config(config)
+    default, disabled = tmp_path / "default", tmp_path / "disabled"
+    run(root, config, default, max_steps=1, directions="a_as_train_b_as_val")
+    run(root, config, disabled, max_steps=1, directions="a_as_train_b_as_val", extra=("--low-mask-rate", "0"))
+    assert json.loads((default / "info.json").read_text())["identity"]["low_mask_rate"] == mp.DEFAULT_LOW_MASK_RATE
+    assert "low_mask_rate" not in json.loads((disabled / "info.json").read_text())["identity"]
+    assert "low_rate_accuracy_gap" in read_csv(default / "optimization_a_as_train_b_as_val.csv")[0]
+    assert "low_rate_accuracy_gap" not in read_csv(disabled / "optimization_a_as_train_b_as_val.csv")[0]
+
+
+def test_low_mask_rate_is_refused_for_pythia(tmp_path):
+    with pytest.raises(ValueError, match="only used by --model mdlm_14m"):
+        mp.train(mp.parser().parse_args(["--data", str(tmp_path), "--output", str(tmp_path / "run"),
+                                         "--low-mask-rate", "0.05", "--cpu"]))

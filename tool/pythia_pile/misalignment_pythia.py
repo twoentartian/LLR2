@@ -90,6 +90,12 @@ PYTHIA_OPTIMIZER_DEFAULTS = {
 OPTIMIZER_OPTIONS = tuple(PYTHIA_OPTIMIZER_DEFAULTS)
 # Evaluation masking draws (MDLM) use --eval-seed plus this offset.
 EVAL_NOISE_SEED_OFFSET = 7_000_003
+# The fixed low-rate evaluation masks (MDLM) use --eval-seed plus this offset.
+LOW_RATE_NOISE_SEED_OFFSET = 7_500_007
+# Default --low-mask-rate for mdlm_14m: the averaged masked accuracy cannot
+# reach 1 (nothing is recoverable when almost every token is masked), so the
+# gap is also measured with a fixed share of masked tokens.
+DEFAULT_LOW_MASK_RATE = 0.05
 # Training masks (MDLM) come from a dedicated per-rank generator seeded with
 # --seed + offset + rank and saved in the training checkpoint, so they do not
 # depend on other consumers of the global RNG (e.g. DataLoader iterators).
@@ -106,6 +112,8 @@ OPTIMIZATION_FIELDS = (
     "running_train_loss", "running_val_loss", "running_train_accuracy", "running_val_accuracy",
     "tokens_per_second", "eval_seconds",
 )
+# Appended to OPTIMIZATION_FIELDS only for runs with --low-mask-rate.
+LOW_RATE_FIELDS = ("low_mask_rate", "low_rate_train_accuracy", "low_rate_val_accuracy", "low_rate_accuracy_gap")
 TRAIN_LOG_FIELDS = (
     "step", "train_target_tokens", "train_nll", "train_accuracy", "val_nll", "val_accuracy",
     "learning_rate", "tokens_per_second",
@@ -253,7 +261,7 @@ def load_eval_subset(dataset, *, sequences, seed, args, device):
 
 
 @torch.no_grad()
-def evaluate_cached(model, cached, *, device, precision, batch_size):
+def evaluate_cached(model, cached, *, device, precision, batch_size, noise_key="noise"):
     was_training = model.training
     model.eval()
     totals = torch.zeros(4, device=device, dtype=torch.float64)
@@ -262,9 +270,9 @@ def evaluate_cached(model, cached, *, device, precision, batch_size):
             inputs = cached["input_ids"][start:start + batch_size]
             labels = cached["labels"][start:start + batch_size]
             noise = None
-            if "noise_probability" in cached:
-                noise = (cached["noise_probability"][start:start + batch_size],
-                         cached["noise_draw"][start:start + batch_size])
+            if f"{noise_key}_probability" in cached:
+                noise = (cached[f"{noise_key}_probability"][start:start + batch_size],
+                         cached[f"{noise_key}_draw"][start:start + batch_size])
             with amp_context(device, precision):
                 loss, correct, scored = model_outputs(model, inputs, labels, noise)
             totals += torch.stack((loss.detach(), correct, labels.ne(-100).sum(), scored)).to(torch.float64)
@@ -518,6 +526,13 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                                 batch_size=args.eval_batch_size)
         val = evaluate_cached(raw_model, eval_sets[val_name], device=device, precision=args.precision,
                               batch_size=args.eval_batch_size)
+        low_rate = {}
+        if args.low_mask_rate:
+            low = [evaluate_cached(raw_model, eval_sets[partition], device=device, precision=args.precision,
+                                   batch_size=args.eval_batch_size, noise_key="low_noise")["accuracy"]
+                   for partition in (train_name, val_name)]
+            low_rate = {"low_mask_rate": args.low_mask_rate, "low_rate_train_accuracy": low[0],
+                        "low_rate_val_accuracy": low[1], "low_rate_accuracy_gap": abs(low[0] - low[1])}
         cosines = [float(row["train_val_gradient_cosine"]) for row in geometry]
         cosines = [value for value in cosines if math.isfinite(value)]
         loss_sum = train["loss"] + val["loss"]
@@ -539,13 +554,16 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             **weights,
             **running,
             "tokens_per_second": tokens_per_second,
+            **low_rate,
             "eval_seconds": time.monotonic() - start,
         }
 
+    optimization_fields = OPTIMIZATION_FIELDS + (LOW_RATE_FIELDS if args.low_mask_rate else ())
+
     def write_evaluation(row, geometry):
         if distributed.is_main():
-            row = {key: row[key] for key in OPTIMIZATION_FIELDS}
-            append_csv(paths["optimization"], OPTIMIZATION_FIELDS, [row])
+            row = {key: row[key] for key in optimization_fields}
+            append_csv(paths["optimization"], optimization_fields, [row])
             if geometry:
                 append_csv(paths["geometry"], GEOMETRY_FIELDS,
                            [{"step": row["step"], **stats, **weights} for stats in geometry])
@@ -555,6 +573,10 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                 name, row["step"], row["epoch"], row["loss_a"], row["loss_b"], row["train_accuracy"],
                 row["val_accuracy"], row["abs_accuracy_gap"], row["abs_loss_gap"], row["train_val_gradient_cosine"],
             )
+            if args.low_mask_rate:
+                LOGGER.info("%s eval step=%d low_mask_rate=%.3f train_acc=%.5f val_acc=%.5f acc_gap=%.5f",
+                            name, row["step"], row["low_mask_rate"], row["low_rate_train_accuracy"],
+                            row["low_rate_val_accuracy"], row["low_rate_accuracy_gap"])
         record_weight_variance(raw_model, paths["variance"], progress["step"])
 
     # interval_totals columns: train nll/correct/tokens/accuracy positions,
@@ -751,6 +773,9 @@ def parser():
     result.add_argument("--eval-sequences", type=int, default=8192, help="Fixed evaluation sequences per partition")
     result.add_argument("--eval-seed", type=int, default=2026)
     result.add_argument("--eval-batch-size", type=int, default=16)
+    result.add_argument("--low-mask-rate", type=float,
+                        help="mdlm_14m: also evaluate with this fixed share of tokens masked and log its accuracy "
+                             f"gap (default {DEFAULT_LOW_MASK_RATE}; 0 disables)")
     result.add_argument("--gap-top-k", type=int, default=5)
     result.add_argument("--log-interval", type=int, default=10)
     result.add_argument("--max-steps", type=int, help="Stop resumably at this step of the current orientation")
@@ -798,8 +823,12 @@ def train(args):
         raise ValueError("Invalid worker count, seed, weight decay, or clipping norm")
     if args.warmup_steps < 0 or not 0 <= args.beta2 < 1:
         raise ValueError("Invalid warmup steps or beta2")
-    if args.model != "mdlm_14m" and args.mask_token_id is not None:
-        raise ValueError("--mask-token-id is only used by --model mdlm_14m")
+    if args.model != "mdlm_14m" and (args.mask_token_id is not None or args.low_mask_rate):
+        raise ValueError("--mask-token-id and --low-mask-rate are only used by --model mdlm_14m")
+    if args.model == "mdlm_14m" and args.low_mask_rate is None:
+        args.low_mask_rate = DEFAULT_LOW_MASK_RATE
+    if args.low_mask_rate is not None and not 0 <= args.low_mask_rate <= 1:
+        raise ValueError("--low-mask-rate must be in [0, 1]")
     if not 0 <= args.warmup_fraction < 1 or not 0 <= args.min_learning_rate <= args.learning_rate:
         raise ValueError("Invalid learning-rate schedule")
     if (args.max_tokens is not None and args.max_tokens <= 0) or (args.max_steps is not None and args.max_steps <= 0):
@@ -873,6 +902,9 @@ def train(args):
     if args.model == "mdlm_14m":
         identity.update(mask_token_id=raw_model.mask_token_id, masking_eps=raw_model.eps,
                         objective_loss="masked diffusion ELBO: sum_masked CE / p, per real token; p ~ U[eps, 1]")
+        if args.low_mask_rate:
+            # Absent when disabled, so runs from before this option still resume with --low-mask-rate 0.
+            identity.update(low_mask_rate=args.low_mask_rate)
     problem = None
     if distributed.is_main():
         info = args.output / "info.json"
@@ -902,6 +934,11 @@ def train(args):
                                         "per-rank generator seeded with seed + %d + rank" % TRAIN_NOISE_SEED_OFFSET,
                     "evaluation_masking": "fixed draw i for evaluation position i, same in A and B",
                     "evaluation_noise_seed": args.eval_seed + EVAL_NOISE_SEED_OFFSET,
+                    **({"low_rate_evaluation": "same evaluation subsets with a fixed share low_mask_rate of "
+                                               "tokens masked (draw i for position i, same in A and B); "
+                                               "low_rate_* columns",
+                        "low_rate_noise_seed": args.eval_seed + LOW_RATE_NOISE_SEED_OFFSET}
+                       if args.low_mask_rate else {}),
                 }} if args.model == "mdlm_14m" else {}),
                 "csv_convention": "loss_a/train_accuracy = train partition, loss_b/val_accuracy = val partition",
             })
@@ -937,6 +974,16 @@ def train(args):
                     shard = slice(distributed.rank(), eval_sizes[name], distributed.world_size())
                     cached["noise_probability"] = probability[shard].to(device)
                     cached["noise_draw"] = draw[shard].to(device)
+            if args.low_mask_rate:
+                count = max(eval_sizes.values())
+                generator = torch.Generator().manual_seed(args.eval_seed + LOW_RATE_NOISE_SEED_OFFSET)
+                low_draw = torch.rand(count, args.sequence_length, generator=generator) < args.low_mask_rate
+                low_probability = torch.full((count,), float(args.low_mask_rate))
+                for name, cached in eval_sets.items():
+                    if cached is not None:
+                        shard = slice(distributed.rank(), eval_sizes[name], distributed.world_size())
+                        cached["low_noise_probability"] = low_probability[shard].to(device)
+                        cached["low_noise_draw"] = low_draw[shard].to(device)
         LOGGER.info("%s parameters=%d; partitions A=%d B=%d target tokens; effective sequences per partition=%d; "
                     "eval sequences per partition=%d every %d steps", args.model,
                     sum(p.numel() for p in raw_model.parameters()),
@@ -962,6 +1009,9 @@ def train(args):
                 "run_order": list(runs),
                 "final_absolute_accuracy_gap": {name: run["final"]["abs_accuracy_gap"] for name, run in runs.items()},
                 "final_absolute_loss_gap": {name: run["final"]["abs_loss_gap"] for name, run in runs.items()},
+                **({"final_low_rate_accuracy_gap": {name: run["final"]["low_rate_accuracy_gap"]
+                                                    for name, run in runs.items()}}
+                   if args.low_mask_rate else {}),
                 "runs": runs,
             })
         distributed.barrier()

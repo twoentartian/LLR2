@@ -20,7 +20,8 @@ from py_src.complete_ml_setup import (
     LANGUAGE_MODEL_RECIPES, MDLM_PRESET_RECIPES, FastTrainingSetup,
 )
 from py_src.language_model.mdlm import (
-    MASKING_EPS, PYTHIA_MASK_TOKEN_ID, build_mdlm, evaluation_noise, sample_masking_probability,
+    MASKING_EPS, PYTHIA_MASK_TOKEN_ID, block_attention_mask, build_block_diffusion, build_mdlm, evaluation_noise,
+    next_token_noise, sample_masking_probability, training_noise,
 )
 from py_src.language_model.pythia import build_pythia, pythia_14m_config
 from py_src.ml_setup_dataset import DatasetType
@@ -281,7 +282,8 @@ def test_evaluation_masks_do_not_depend_on_world_size(tmp_path):
     first = read_csv(single / "optimization_a_as_train_b_as_val.csv")[0]
     second = read_csv(parallel / "optimization_a_as_train_b_as_val.csv")[0]
     for key in ("loss_a", "loss_b", "train_accuracy", "val_accuracy",
-                "low_rate_train_accuracy", "low_rate_val_accuracy"):
+                "low_rate_train_accuracy", "low_rate_val_accuracy",
+                "next_token_train_accuracy", "next_token_val_accuracy"):
         assert float(first[key]) == pytest.approx(float(second[key]), rel=1e-5)
 
 
@@ -303,14 +305,158 @@ def test_low_mask_rate_defaults_and_can_be_disabled(tmp_path):
     tiny_mdlm_config(config)
     default, disabled = tmp_path / "default", tmp_path / "disabled"
     run(root, config, default, max_steps=1, directions="a_as_train_b_as_val")
-    run(root, config, disabled, max_steps=1, directions="a_as_train_b_as_val", extra=("--low-mask-rate", "0"))
+    run(root, config, disabled, max_steps=1, directions="a_as_train_b_as_val",
+        extra=("--low-mask-rate", "0", "--no-next-token-eval"))
     assert json.loads((default / "info.json").read_text())["identity"]["low_mask_rate"] == mp.DEFAULT_LOW_MASK_RATE
     assert "low_mask_rate" not in json.loads((disabled / "info.json").read_text())["identity"]
     assert "low_rate_accuracy_gap" in read_csv(default / "optimization_a_as_train_b_as_val.csv")[0]
     assert "low_rate_accuracy_gap" not in read_csv(disabled / "optimization_a_as_train_b_as_val.csv")[0]
+    assert "next_token_accuracy_gap" in read_csv(default / "optimization_a_as_train_b_as_val.csv")[0]
+    assert "next_token_accuracy_gap" not in read_csv(disabled / "optimization_a_as_train_b_as_val.csv")[0]
+    assert "next_token_eval" not in json.loads((disabled / "info.json").read_text())["identity"]
 
 
 def test_low_mask_rate_is_refused_for_pythia(tmp_path):
     with pytest.raises(ValueError, match="only used by --model mdlm_14m"):
         mp.train(mp.parser().parse_args(["--data", str(tmp_path), "--output", str(tmp_path / "run"),
                                          "--low-mask-rate", "0.05", "--cpu"]))
+
+
+@pytest.mark.parametrize("block_size", [1, 3, 4])
+def test_block_attention_mask_structure(block_size):
+    length = 8
+    mask = block_attention_mask(length, block_size)
+    block = [i // block_size for i in range(length)]
+    for q in range(length):
+        for k in range(length):
+            assert mask[q, k] == (block[q] == block[k])  # noisy -> noisy, same block
+            assert mask[q, length + k] == (block[k] < block[q])  # noisy -> earlier clean blocks
+            assert not mask[length + q, k]  # clean never sees noisy
+            assert mask[length + q, length + k] == (block[k] <= block[q])  # block-causal clean
+
+
+@pytest.mark.parametrize("block_size", [1, 3])
+def test_block_diffusion_sees_only_its_block_and_earlier_clean_blocks(block_size):
+    torch.manual_seed(0)
+    model = build_block_diffusion(tiny_mdlm_config(), block_size=block_size, mask_token_id=MASK).eval()
+    length = 8
+    clean = torch.randint(0, 30, (2, length))
+    noisy = clean.clone()
+    noisy[:, ::2] = MASK
+    valid = torch.ones_like(clean, dtype=torch.bool)
+    with torch.no_grad():
+        base = model.denoiser_logits(noisy, clean, valid)
+        assert base.shape == (2, length, 32)
+        for position in range(length):
+            start = position // block_size * block_size
+            end = start + block_size
+            # Clean tokens from the position's own block on are invisible.
+            later_clean = clean.clone()
+            later_clean[:, start:] = (later_clean[:, start:] + 1) % 30
+            torch.testing.assert_close(model.denoiser_logits(noisy, later_clean, valid)[:, position],
+                                       base[:, position], rtol=0, atol=0)
+            # Noisy tokens of other blocks are invisible.
+            other_noisy = noisy.clone()
+            other = torch.ones(length, dtype=torch.bool)
+            other[start:end] = False
+            other_noisy[:, other] = (other_noisy[:, other] + 1) % 30
+            torch.testing.assert_close(model.denoiser_logits(other_noisy, clean, valid)[:, position],
+                                       base[:, position], rtol=0, atol=0)
+            if start > 0:
+                earlier = clean.clone()
+                earlier[:, start - 1] = (earlier[:, start - 1] + 1) % 30
+                assert (model.denoiser_logits(noisy, earlier, valid)[:, position] - base[:, position]).abs().max() > 0
+
+
+def test_block_size_covering_the_window_is_the_mdlm():
+    torch.manual_seed(0)
+    mdlm = build_mdlm(tiny_mdlm_config(), mask_token_id=MASK).eval()
+    torch.manual_seed(0)
+    block = build_block_diffusion(tiny_mdlm_config(), block_size=8, mask_token_id=MASK).eval()
+    ids = torch.randint(0, 30, (4, 8))
+    labels = ids.clone()
+    expected = training_noise(ids.shape, generator=torch.Generator().manual_seed(3), device="cpu")
+    actual = training_noise(ids.shape, generator=torch.Generator().manual_seed(3), device="cpu", block_size=8)
+    for left, right in zip(expected, actual):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    with torch.no_grad():
+        for left, right in zip(mdlm(ids, labels, expected), block(ids, labels, actual)):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+
+def test_block_noise_is_constant_within_blocks():
+    probability, draw = training_noise((5, 10), generator=torch.Generator().manual_seed(1), device="cpu",
+                                       block_size=4)
+    assert probability.shape == draw.shape == (5, 10)
+    for start in (0, 4, 8):
+        block = probability[:, start:start + 4]
+        assert (block == block[:, :1]).all()
+    # One antithetic stratum per (sequence, block): 15 blocks cover [eps, 1].
+    blocks = torch.cat([probability[:, 0], probability[:, 4], probability[:, 8]]).sort().values
+    strata = ((blocks - MASKING_EPS) / (1 - MASKING_EPS) * 15).floor().long()
+    assert strata.tolist() == list(range(15))
+    probability, draw = evaluation_noise(6, 10, seed=1, block_size=4)
+    assert probability.shape == (6, 10) and (probability[:, 4:8] == probability[:, 4:5]).all()
+
+
+@pytest.mark.parametrize("block_size", [None, 1, 4])
+def test_next_token_noise_masks_the_rest_of_the_block(block_size):
+    probability, draw, scored = next_token_noise(50, 12, seed=5, block_size=block_size)
+    assert (probability == 1).all()
+    assert (scored.sum(dim=1) == 1).all() and not scored[:, 0].any()
+    position = scored.float().argmax(dim=1)
+    block = block_size or 12
+    for row in range(50):
+        i = int(position[row])
+        expected = [j >= i and j // block == i // block for j in range(12)]
+        assert draw[row].tolist() == expected
+
+
+def test_next_token_prediction_uses_only_the_left_context():
+    torch.manual_seed(0)
+    for model in (build_mdlm(tiny_mdlm_config(), mask_token_id=MASK).eval(),
+                  build_block_diffusion(tiny_mdlm_config(), block_size=1, mask_token_id=MASK).eval(),
+                  build_block_diffusion(tiny_mdlm_config(), block_size=3, mask_token_id=MASK).eval()):
+        ids = torch.randint(0, 30, (6, 8))
+        noise = next_token_noise(6, 8, seed=2, block_size=getattr(model, "block_size", None))
+        position = noise[2].float().argmax(dim=1)
+        changed = ids.clone()
+        for row in range(6):
+            changed[row, position[row]:] = (changed[row, position[row]:] + 1) % 30
+        with torch.no_grad():
+            loss, correct, scored = model(ids, ids, noise)
+            assert int(scored) == 6
+            # Changing the scored token and everything after it changes only the target.
+            rows = torch.arange(6)
+            valid = torch.ones_like(ids, dtype=torch.bool)
+            noisy = torch.where(noise[1], torch.full_like(ids, MASK), ids)
+            noisy_changed = torch.where(noise[1], torch.full_like(ids, MASK), changed)
+            torch.testing.assert_close(model.denoiser_logits(noisy, ids, valid)[rows, position],
+                                       model.denoiser_logits(noisy_changed, changed, valid)[rows, position],
+                                       rtol=0, atol=0)
+
+
+def test_misalignment_with_block_diffusion(tmp_path):
+    root = corpus(tmp_path)
+    config = tmp_path / "tiny.json"
+    tiny_mdlm_config(config)
+    output = tmp_path / "run"
+    run(root, config, output, extra=("--block-size", "2", "--low-mask-rate", "0.5"))
+    info = json.loads((output / "info.json").read_text())
+    assert info["identity"]["block_size"] == 2 and info["identity"]["next_token_eval"] is True
+    summary = json.loads((output / "summary.json").read_text())
+    assert set(summary["final_next_token_accuracy_gap"]) == set(mp.DIRECTIONS)
+    first = read_csv(output / "optimization_a_as_train_b_as_val.csv")
+    second = read_csv(output / "optimization_b_as_train_a_as_val.csv")
+    for row in first + second:
+        for key in ("train_accuracy", "val_accuracy", "next_token_train_accuracy", "next_token_val_accuracy"):
+            assert 0 <= float(row[key]) <= 1
+    assert first[0]["next_token_train_accuracy"] == second[0]["next_token_val_accuracy"]
+    assert first[0]["loss_a"] == second[0]["loss_b"]
+
+
+def test_block_size_and_next_token_eval_are_refused_for_pythia(tmp_path):
+    for flag in (["--block-size", "4"], ["--next-token-eval"]):
+        with pytest.raises(ValueError, match="only used by --model mdlm_14m"):
+            mp.train(mp.parser().parse_args(["--data", str(tmp_path), "--output", str(tmp_path / "run"),
+                                             "--cpu", *flag]))

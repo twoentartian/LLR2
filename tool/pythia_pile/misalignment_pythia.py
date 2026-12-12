@@ -68,7 +68,8 @@ from misalignment.gradient_combination import NormalizedGradientCombiner
 from misalignment.gradient_geometry import GRADIENT_GEOMETRY_FIELDS, GradientGeometryAccumulator
 from py_src import distributed
 from py_src.language_model.mdlm import (
-    MASKING_EPS, PYTHIA_MASK_TOKEN_ID, build_mdlm, evaluation_noise, training_noise,
+    MASKING_EPS, PYTHIA_MASK_TOKEN_ID, build_block_diffusion, build_mdlm, evaluation_noise, next_token_noise,
+    training_noise,
 )
 from py_src.language_model.pile import ExactTokenBatchSampler, PileTokenDataset
 from py_src.language_model.pythia import build_pythia
@@ -92,6 +93,8 @@ OPTIMIZER_OPTIONS = tuple(PYTHIA_OPTIMIZER_DEFAULTS)
 EVAL_NOISE_SEED_OFFSET = 7_000_003
 # The fixed low-rate evaluation masks (MDLM) use --eval-seed plus this offset.
 LOW_RATE_NOISE_SEED_OFFSET = 7_500_007
+# The fixed next-token evaluation positions (MDLM) use --eval-seed plus this offset.
+NEXT_TOKEN_SEED_OFFSET = 7_700_011
 # Default --low-mask-rate for mdlm_14m: the averaged masked accuracy cannot
 # reach 1 (nothing is recoverable when almost every token is masked), so the
 # gap is also measured with a fixed share of masked tokens.
@@ -114,6 +117,8 @@ OPTIMIZATION_FIELDS = (
 )
 # Appended to OPTIMIZATION_FIELDS only for runs with --low-mask-rate.
 LOW_RATE_FIELDS = ("low_mask_rate", "low_rate_train_accuracy", "low_rate_val_accuracy", "low_rate_accuracy_gap")
+# Appended for runs with --next-token-eval.
+NEXT_TOKEN_FIELDS = ("next_token_train_accuracy", "next_token_val_accuracy", "next_token_accuracy_gap")
 TRAIN_LOG_FIELDS = (
     "step", "train_target_tokens", "train_nll", "train_accuracy", "val_nll", "val_accuracy",
     "learning_rate", "tokens_per_second",
@@ -217,7 +222,8 @@ def ratio(numerator, denominator):
     return numerator / denominator if denominator else float("nan")
 
 
-def window_gradients(model, parameters, window, *, device, precision, totals, noise_generator=None):
+def window_gradients(model, parameters, window, *, device, precision, totals, noise_generator=None,
+                     block_size=None):
     """Local sum-NLL gradients of one rank's microbatches at fixed parameters.
 
     ``totals``: NLL sum, correct predictions, target tokens, accuracy positions.
@@ -231,7 +237,7 @@ def window_gradients(model, parameters, window, *, device, precision, totals, no
         inputs, labels = (batch[key].to(device, non_blocking=True) for key in ("input_ids", "labels"))
         noise = None
         if noise_generator is not None:
-            noise = training_noise(inputs.shape, generator=noise_generator, device=device)
+            noise = training_noise(inputs.shape, generator=noise_generator, device=device, block_size=block_size)
         with amp_context(device, precision):
             loss, correct, scored = model_outputs(model, inputs, labels, noise)
         loss.backward()
@@ -273,6 +279,8 @@ def evaluate_cached(model, cached, *, device, precision, batch_size, noise_key="
             if f"{noise_key}_probability" in cached:
                 noise = (cached[f"{noise_key}_probability"][start:start + batch_size],
                          cached[f"{noise_key}_draw"][start:start + batch_size])
+                if f"{noise_key}_scored" in cached:
+                    noise += (cached[f"{noise_key}_scored"][start:start + batch_size],)
             with amp_context(device, precision):
                 loss, correct, scored = model_outputs(model, inputs, labels, noise)
             totals += torch.stack((loss.detach(), correct, labels.ne(-100).sum(), scored)).to(torch.float64)
@@ -533,6 +541,12 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                    for partition in (train_name, val_name)]
             low_rate = {"low_mask_rate": args.low_mask_rate, "low_rate_train_accuracy": low[0],
                         "low_rate_val_accuracy": low[1], "low_rate_accuracy_gap": abs(low[0] - low[1])}
+        if args.next_token_eval:
+            following = [evaluate_cached(raw_model, eval_sets[partition], device=device, precision=args.precision,
+                                         batch_size=args.eval_batch_size, noise_key="next_noise")["accuracy"]
+                         for partition in (train_name, val_name)]
+            low_rate.update(next_token_train_accuracy=following[0], next_token_val_accuracy=following[1],
+                            next_token_accuracy_gap=abs(following[0] - following[1]))
         cosines = [float(row["train_val_gradient_cosine"]) for row in geometry]
         cosines = [value for value in cosines if math.isfinite(value)]
         loss_sum = train["loss"] + val["loss"]
@@ -558,7 +572,8 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             "eval_seconds": time.monotonic() - start,
         }
 
-    optimization_fields = OPTIMIZATION_FIELDS + (LOW_RATE_FIELDS if args.low_mask_rate else ())
+    optimization_fields = (OPTIMIZATION_FIELDS + (LOW_RATE_FIELDS if args.low_mask_rate else ())
+                           + (NEXT_TOKEN_FIELDS if args.next_token_eval else ()))
 
     def write_evaluation(row, geometry):
         if distributed.is_main():
@@ -577,6 +592,10 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
                 LOGGER.info("%s eval step=%d low_mask_rate=%.3f train_acc=%.5f val_acc=%.5f acc_gap=%.5f",
                             name, row["step"], row["low_mask_rate"], row["low_rate_train_accuracy"],
                             row["low_rate_val_accuracy"], row["low_rate_accuracy_gap"])
+            if args.next_token_eval:
+                LOGGER.info("%s eval step=%d next_token train_acc=%.5f val_acc=%.5f acc_gap=%.5f",
+                            name, row["step"], row["next_token_train_accuracy"], row["next_token_val_accuracy"],
+                            row["next_token_accuracy_gap"])
         record_weight_variance(raw_model, paths["variance"], progress["step"])
 
     # interval_totals columns: train nll/correct/tokens/accuracy positions,
@@ -623,10 +642,10 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             step_totals = torch.zeros(8, device=device, dtype=torch.float64)
             train_gradients, train_local = window_gradients(
                 model, parameters, train_window, device=device, precision=args.precision, totals=step_totals[:4],
-                noise_generator=noise_generator)
+                noise_generator=noise_generator, block_size=args.block_size)
             val_gradients, val_local = window_gradients(
                 model, parameters, val_window, device=device, precision=args.precision, totals=step_totals[4:],
-                noise_generator=noise_generator)
+                noise_generator=noise_generator, block_size=args.block_size)
             counts = torch.tensor([train_local, val_local], dtype=torch.int64, device=device)
             distributed.sum_tensor(counts)
             train_tokens, val_tokens = (int(value) for value in counts.tolist())
@@ -776,6 +795,12 @@ def parser():
     result.add_argument("--low-mask-rate", type=float,
                         help="mdlm_14m: also evaluate with this fixed share of tokens masked and log its accuracy "
                              f"gap (default {DEFAULT_LOW_MASK_RATE}; 0 disables)")
+    result.add_argument("--next-token-eval", action=argparse.BooleanOptionalAction,
+                        help="mdlm_14m: also score one fixed position per evaluation sequence from its clean "
+                             "left context only (default on)")
+    result.add_argument("--block-size", type=int,
+                        help="mdlm_14m: block diffusion (BD3-LM) with this block size; 1 is next-token "
+                             "prediction, unset is the MDLM (one block per window)")
     result.add_argument("--gap-top-k", type=int, default=5)
     result.add_argument("--log-interval", type=int, default=10)
     result.add_argument("--max-steps", type=int, help="Stop resumably at this step of the current orientation")
@@ -823,8 +848,14 @@ def train(args):
         raise ValueError("Invalid worker count, seed, weight decay, or clipping norm")
     if args.warmup_steps < 0 or not 0 <= args.beta2 < 1:
         raise ValueError("Invalid warmup steps or beta2")
-    if args.model != "mdlm_14m" and (args.mask_token_id is not None or args.low_mask_rate):
-        raise ValueError("--mask-token-id and --low-mask-rate are only used by --model mdlm_14m")
+    if args.model != "mdlm_14m" and (args.mask_token_id is not None or args.low_mask_rate
+                                     or args.next_token_eval or args.block_size is not None):
+        raise ValueError("--mask-token-id, --low-mask-rate, --next-token-eval and --block-size are only used by "
+                         "--model mdlm_14m")
+    if args.model == "mdlm_14m" and args.next_token_eval is None:
+        args.next_token_eval = True
+    if args.block_size is not None and args.block_size <= 0:
+        raise ValueError("--block-size must be positive")
     if args.model == "mdlm_14m" and args.low_mask_rate is None:
         args.low_mask_rate = DEFAULT_LOW_MASK_RATE
     if args.low_mask_rate is not None and not 0 <= args.low_mask_rate <= 1:
@@ -856,7 +887,11 @@ def train(args):
     if args.model == "mdlm_14m":
         # Same seeded construction as build_pythia, hence the same initial weights.
         mask_token_id = PYTHIA_MASK_TOKEN_ID if args.mask_token_id is None else args.mask_token_id
-        raw_model = build_mdlm(config, attention=args.attention, mask_token_id=mask_token_id).to(device)
+        if args.block_size is None:
+            raw_model = build_mdlm(config, attention=args.attention, mask_token_id=mask_token_id).to(device)
+        else:
+            raw_model = build_block_diffusion(config, block_size=args.block_size, attention=args.attention,
+                                              mask_token_id=mask_token_id).to(device)
     else:
         raw_model = build_pythia(config, attention=args.attention).to(device)
     config = raw_model.model.config
@@ -905,6 +940,13 @@ def train(args):
         if args.low_mask_rate:
             # Absent when disabled, so runs from before this option still resume with --low-mask-rate 0.
             identity.update(low_mask_rate=args.low_mask_rate)
+        # Likewise absent when off, so earlier runs resume with --no-next-token-eval.
+        if args.next_token_eval:
+            identity.update(next_token_eval=True)
+        if args.block_size is not None:
+            identity.update(block_size=args.block_size,
+                            objective_loss="block diffusion (BD3-LM) ELBO: per-block p ~ U[eps, 1], "
+                                           "sum_masked CE / p, per real token")
     problem = None
     if distributed.is_main():
         info = args.output / "info.json"
@@ -939,6 +981,14 @@ def train(args):
                                                "low_rate_* columns",
                         "low_rate_noise_seed": args.eval_seed + LOW_RATE_NOISE_SEED_OFFSET}
                        if args.low_mask_rate else {}),
+                    **({"next_token_evaluation": "one fixed position i per evaluation sequence (same in A and B); "
+                                                 "token i and the rest of its block masked, clean left context; "
+                                                 "next_token_* columns",
+                        "next_token_seed": args.eval_seed + NEXT_TOKEN_SEED_OFFSET}
+                       if args.next_token_eval else {}),
+                    **({"block_diffusion": "BD3-LM, block size %d: per-block p, a block sees its noisy tokens "
+                                           "and the clean tokens of earlier blocks" % args.block_size}
+                       if args.block_size is not None else {}),
                 }} if args.model == "mdlm_14m" else {}),
                 "csv_convention": "loss_a/train_accuracy = train partition, loss_b/val_accuracy = val partition",
             })
@@ -968,7 +1018,8 @@ def train(args):
             # Position i of either evaluation set gets masking draw i; each
             # rank keeps the positions of its shard (indices[rank::world]).
             probability, draw = evaluation_noise(max(eval_sizes.values()), args.sequence_length,
-                                                 seed=args.eval_seed + EVAL_NOISE_SEED_OFFSET, eps=MASKING_EPS)
+                                                 seed=args.eval_seed + EVAL_NOISE_SEED_OFFSET, eps=MASKING_EPS,
+                                                 block_size=args.block_size)
             for name, cached in eval_sets.items():
                 if cached is not None:
                     shard = slice(distributed.rank(), eval_sizes[name], distributed.world_size())
@@ -984,6 +1035,14 @@ def train(args):
                         shard = slice(distributed.rank(), eval_sizes[name], distributed.world_size())
                         cached["low_noise_probability"] = low_probability[shard].to(device)
                         cached["low_noise_draw"] = low_draw[shard].to(device)
+            if args.next_token_eval:
+                next_noise = next_token_noise(max(eval_sizes.values()), args.sequence_length,
+                                              seed=args.eval_seed + NEXT_TOKEN_SEED_OFFSET, block_size=args.block_size)
+                for name, cached in eval_sets.items():
+                    if cached is not None:
+                        shard = slice(distributed.rank(), eval_sizes[name], distributed.world_size())
+                        for key, value in zip(("probability", "draw", "scored"), next_noise):
+                            cached[f"next_noise_{key}"] = value[shard].to(device)
         LOGGER.info("%s parameters=%d; partitions A=%d B=%d target tokens; effective sequences per partition=%d; "
                     "eval sequences per partition=%d every %d steps", args.model,
                     sum(p.numel() for p in raw_model.parameters()),
@@ -1012,6 +1071,9 @@ def train(args):
                 **({"final_low_rate_accuracy_gap": {name: run["final"]["low_rate_accuracy_gap"]
                                                     for name, run in runs.items()}}
                    if args.low_mask_rate else {}),
+                **({"final_next_token_accuracy_gap": {name: run["final"]["next_token_accuracy_gap"]
+                                                      for name, run in runs.items()}}
+                   if args.next_token_eval else {}),
                 "runs": runs,
             })
         distributed.barrier()

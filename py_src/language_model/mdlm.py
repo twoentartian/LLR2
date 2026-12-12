@@ -74,15 +74,21 @@ def _per_token(probability, sequence_length, block_size, blocks):
     return probability.view(-1, blocks).repeat_interleave(block_size, dim=1)[:, :sequence_length]
 
 
-def training_noise(shape, *, generator, device, eps=MASKING_EPS, block_size=None):
+def training_noise(shape, *, generator, device, eps=MASKING_EPS, block_size=None, fixed_probability=None):
     """(p, mask draw) for one micro-batch from a dedicated generator.
 
     p has one entry per sequence for the MDLM and one per token (constant
     within a block) for block diffusion. With a single block the generator is
-    consumed exactly as for the MDLM.
+    consumed exactly as for the MDLM. ``fixed_probability`` replaces p ~ U[eps, 1]
+    by a constant; 1 masks every token (block size 1: next-token prediction
+    from the clean left context at every position, weight 1, as for an
+    autoregressive model).
     """
     blocks = block_count(shape[1], block_size)
-    probability = sample_masking_probability(shape[0] * blocks, eps=eps, device=device, generator=generator)
+    if fixed_probability is None:
+        probability = sample_masking_probability(shape[0] * blocks, eps=eps, device=device, generator=generator)
+    else:
+        probability = torch.full((shape[0] * blocks,), float(fixed_probability), device=device)
     if blocks > 1:
         probability = _per_token(probability, shape[1], block_size, blocks)
     draw = torch.rand(shape, device=device, generator=generator) < (

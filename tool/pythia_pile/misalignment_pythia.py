@@ -223,7 +223,7 @@ def ratio(numerator, denominator):
 
 
 def window_gradients(model, parameters, window, *, device, precision, totals, noise_generator=None,
-                     block_size=None):
+                     block_size=None, fixed_probability=None):
     """Local sum-NLL gradients of one rank's microbatches at fixed parameters.
 
     ``totals``: NLL sum, correct predictions, target tokens, accuracy positions.
@@ -237,7 +237,8 @@ def window_gradients(model, parameters, window, *, device, precision, totals, no
         inputs, labels = (batch[key].to(device, non_blocking=True) for key in ("input_ids", "labels"))
         noise = None
         if noise_generator is not None:
-            noise = training_noise(inputs.shape, generator=noise_generator, device=device, block_size=block_size)
+            noise = training_noise(inputs.shape, generator=noise_generator, device=device, block_size=block_size,
+                                   fixed_probability=fixed_probability)
         with amp_context(device, precision):
             loss, correct, scored = model_outputs(model, inputs, labels, noise)
         loss.backward()
@@ -642,10 +643,12 @@ def run_direction(name, *, args, identity, raw_model, model, initial_state, eval
             step_totals = torch.zeros(8, device=device, dtype=torch.float64)
             train_gradients, train_local = window_gradients(
                 model, parameters, train_window, device=device, precision=args.precision, totals=step_totals[:4],
-                noise_generator=noise_generator, block_size=args.block_size)
+                noise_generator=noise_generator, block_size=args.block_size,
+                fixed_probability=args.training_mask_rate)
             val_gradients, val_local = window_gradients(
                 model, parameters, val_window, device=device, precision=args.precision, totals=step_totals[4:],
-                noise_generator=noise_generator, block_size=args.block_size)
+                noise_generator=noise_generator, block_size=args.block_size,
+                fixed_probability=args.training_mask_rate)
             counts = torch.tensor([train_local, val_local], dtype=torch.int64, device=device)
             distributed.sum_tensor(counts)
             train_tokens, val_tokens = (int(value) for value in counts.tolist())
@@ -801,6 +804,10 @@ def parser():
     result.add_argument("--block-size", type=int,
                         help="mdlm_14m: block diffusion (BD3-LM) with this block size; 1 is next-token "
                              "prediction, unset is the MDLM (one block per window)")
+    result.add_argument("--training-mask-rate", type=float,
+                        help="mdlm_14m: mask this fixed share of each block in training instead of p ~ U[eps, 1]; "
+                             "1 with --block-size 1 trains every position from its clean left context "
+                             "(the autoregressive objective)")
     result.add_argument("--gap-top-k", type=int, default=5)
     result.add_argument("--log-interval", type=int, default=10)
     result.add_argument("--max-steps", type=int, help="Stop resumably at this step of the current orientation")
@@ -849,9 +856,12 @@ def train(args):
     if args.warmup_steps < 0 or not 0 <= args.beta2 < 1:
         raise ValueError("Invalid warmup steps or beta2")
     if args.model != "mdlm_14m" and (args.mask_token_id is not None or args.low_mask_rate
-                                     or args.next_token_eval or args.block_size is not None):
-        raise ValueError("--mask-token-id, --low-mask-rate, --next-token-eval and --block-size are only used by "
-                         "--model mdlm_14m")
+                                     or args.next_token_eval or args.block_size is not None
+                                     or args.training_mask_rate is not None):
+        raise ValueError("--mask-token-id, --low-mask-rate, --next-token-eval, --block-size and "
+                         "--training-mask-rate are only used by --model mdlm_14m")
+    if args.training_mask_rate is not None and not 0 < args.training_mask_rate <= 1:
+        raise ValueError("--training-mask-rate must be in (0, 1]")
     if args.model == "mdlm_14m" and args.next_token_eval is None:
         args.next_token_eval = True
     if args.block_size is not None and args.block_size <= 0:
@@ -947,6 +957,10 @@ def train(args):
             identity.update(block_size=args.block_size,
                             objective_loss="block diffusion (BD3-LM) ELBO: per-block p ~ U[eps, 1], "
                                            "sum_masked CE / p, per real token")
+        if args.training_mask_rate is not None:
+            identity.update(training_mask_rate=args.training_mask_rate,
+                            objective_loss=identity["objective_loss"].replace(
+                                "p ~ U[eps, 1]", "fixed p = %g" % args.training_mask_rate))
     problem = None
     if distributed.is_main():
         info = args.output / "info.json"
@@ -989,6 +1003,9 @@ def train(args):
                     **({"block_diffusion": "BD3-LM, block size %d: per-block p, a block sees its noisy tokens "
                                            "and the clean tokens of earlier blocks" % args.block_size}
                        if args.block_size is not None else {}),
+                    **({"training_mask_rate": "training masks a fixed share %g of each block (p constant, "
+                                              "loss weight 1/p)" % args.training_mask_rate}
+                       if args.training_mask_rate is not None else {}),
                 }} if args.model == "mdlm_14m" else {}),
                 "csv_convention": "loss_a/train_accuracy = train partition, loss_b/val_accuracy = val partition",
             })

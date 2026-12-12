@@ -399,6 +399,30 @@ def test_block_noise_is_constant_within_blocks():
     assert probability.shape == (6, 10) and (probability[:, 4:8] == probability[:, 4:5]).all()
 
 
+def test_fixed_training_mask_rate():
+    for block_size in (None, 1, 4):
+        probability, draw = training_noise((3, 10), generator=torch.Generator().manual_seed(1), device="cpu",
+                                           block_size=block_size, fixed_probability=1.0)
+        assert (probability == 1).all() and draw.all()
+    probability, draw = training_noise((200, 50), generator=torch.Generator().manual_seed(1), device="cpu",
+                                       block_size=5, fixed_probability=0.25)
+    assert (probability == 0.25).all() and abs(draw.float().mean().item() - 0.25) < 0.01
+
+
+def test_fully_masked_block_size_one_is_the_mean_next_token_loss():
+    torch.manual_seed(0)
+    model = build_block_diffusion(tiny_mdlm_config(), block_size=1, mask_token_id=MASK).eval()
+    ids = torch.randint(0, 30, (4, 8))
+    noise = training_noise(ids.shape, generator=None, device="cpu", block_size=1, fixed_probability=1.0)
+    with torch.no_grad():
+        loss, correct, scored = model(ids, ids, noise)
+        logits = model.denoiser_logits(torch.full_like(ids, MASK), ids, torch.ones_like(ids, dtype=torch.bool))
+        logits = logits.float().masked_fill(model.mask_column, float("-inf"))
+    assert int(scored) == ids.numel()
+    torch.testing.assert_close(loss, F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), ids.reshape(-1),
+                                                     reduction="sum"))
+
+
 @pytest.mark.parametrize("block_size", [None, 1, 4])
 def test_next_token_noise_masks_the_rest_of_the_block(block_size):
     probability, draw, scored = next_token_noise(50, 12, seed=5, block_size=block_size)
@@ -455,8 +479,21 @@ def test_misalignment_with_block_diffusion(tmp_path):
     assert first[0]["loss_a"] == second[0]["loss_b"]
 
 
+def test_misalignment_with_autoregressive_block_diffusion(tmp_path):
+    root = corpus(tmp_path)
+    config = tmp_path / "tiny.json"
+    tiny_mdlm_config(config)
+    output = tmp_path / "run"
+    run(root, config, output, extra=("--block-size", "1", "--training-mask-rate", "1"))
+    identity = json.loads((output / "info.json").read_text())["identity"]
+    assert identity["training_mask_rate"] == 1 and "fixed p = 1" in identity["objective_loss"]
+    with pytest.raises(ValueError, match="training-mask-rate must be"):
+        mp.train(mp.parser().parse_args(["--data", str(root), "--output", str(tmp_path / "bad"), "--cpu",
+                                         "--model", "mdlm_14m", "--training-mask-rate", "0"]))
+
+
 def test_block_size_and_next_token_eval_are_refused_for_pythia(tmp_path):
-    for flag in (["--block-size", "4"], ["--next-token-eval"]):
+    for flag in (["--block-size", "4"], ["--next-token-eval"], ["--training-mask-rate", "1"]):
         with pytest.raises(ValueError, match="only used by --model mdlm_14m"):
             mp.train(mp.parser().parse_args(["--data", str(tmp_path), "--output", str(tmp_path / "run"),
                                              "--cpu", *flag]))

@@ -4,9 +4,12 @@ split_permutation.pt fixes which source positions form each half. This
 fingerprint fixes what those positions hold: the sample identities (file paths
 relative to the dataset root, pixel arrays, equations, image names), their
 targets or captions, and task mappings (class_to_idx, the modular tokenizer),
-in source order. Reordering, replacing or relabelling examples changes it even
-when the length and the paths stay the same. Transforms are not covered; the
-preprocessing is recorded separately.
+in source order. Reordering or relabelling examples changes it even when the
+length and the paths stay the same, and so does changing an in-memory example
+(pixel arrays, equations). File-backed images (ImageFolder, Flowers102,
+Flickr30k) are identified by name only: different bytes under the same file
+name are not detected. Transforms are not covered; the preprocessing is
+recorded separately.
 
 A dataset whose structure is not recognized has no fingerprint
 (:class:`UnsupportedDataset`); callers then report source identity as
@@ -79,8 +82,21 @@ def _leaf(dataset: Dataset, digest) -> str:
     raise UnsupportedDataset(type(dataset).__name__)
 
 
+def _known_wrapper_child(dataset: Any) -> Any:
+    """The inner dataset of a wrapper that keeps it in a private attribute."""
+    try:  # the modular halves: ArithmeticDataset inside the grokking setup's map-style wrapper
+        from py_src.ml_setup.grokking import GrokkingArithmeticDataset
+    except ImportError:
+        return None
+    return dataset._dataset if isinstance(dataset, GrokkingArithmeticDataset) else None
+
+
 def _walk(dataset: Dataset, digest, contents: list[str]) -> None:
     digest.update(f"|{type(dataset).__name__}:{len(dataset)}|".encode())
+    inner = _known_wrapper_child(dataset)
+    if inner is not None:
+        _walk(inner, digest, contents)
+        return
     if isinstance(dataset, Subset):
         _update_array(digest, np.asarray(dataset.indices, dtype=np.int64))
         _walk(dataset.dataset, digest, contents)

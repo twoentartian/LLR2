@@ -516,6 +516,150 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(self.fresh_summary["baseline_command_source"], "command_argv.json")
 
 
+    def test_null_fingerprint_is_told_apart_from_a_missing_one(self):
+        nulled = self.root / "null_fingerprint"
+        shutil.copytree(self.fresh / "baseline", nulled)
+        summary = json.loads((nulled / "summary.json").read_text())
+        summary["source_fingerprint"] = None
+        (nulled / "summary.json").write_text(json.dumps(summary))
+        identity = self.saved("--probe_steps", "0", run_dir=nulled, name="null_fingerprint_out")[
+            "metadata"]["source_identity"]
+        self.assertTrue(identity.startswith("unverified"))
+        self.assertIn("null source_fingerprint", identity)
+        self.assertNotIn("older version 2", identity)
+
+    def without_epochs(self, name, *, val_weight=None, summary=True, runs=True):
+        """A copy of the baseline whose command has no --epochs (and optionally less metadata)."""
+        run_dir = self.root / name
+        shutil.copytree(self.fresh / "baseline", run_dir)
+        command = json.loads((run_dir / "command_argv.json").read_text())
+        argv = command["argv"]
+        while "--epochs" in argv:
+            index = argv.index("--epochs")
+            del argv[index:index + 2]
+        if val_weight is not None:
+            argv[len(argv) - 1 - argv[::-1].index("--val_gradient_weight_function") + 1] = val_weight
+        (run_dir / "command_argv.json").write_text(json.dumps(command))
+        if not summary:
+            (run_dir / "summary.json").unlink()
+        elif not runs:
+            recorded = json.loads((run_dir / "summary.json").read_text())
+            del recorded["runs"]
+            (run_dir / "summary.json").write_text(json.dumps(recorded))
+        return run_dir
+
+    def test_unknown_epoch_count_with_missing_metadata(self):
+        # Explicit seed, no --epochs, no summary.json: constant 1/0 weights pass, metadata is reported missing.
+        result = self.saved("--probe_steps", "0", run_dir=self.without_epochs("no_epochs_no_summary", summary=False),
+                            name="no_epochs_no_summary_out")
+        self.assertIn("summary.json", result["metadata"]["missing"])
+        self.assertIn("command: training-only weights 1/0 at every epoch", result["metadata"]["verified"])
+        result = self.saved("--probe_steps", "0", run_dir=self.without_epochs("no_epochs_no_runs", runs=False),
+                            name="no_epochs_no_runs_out")
+        self.assertIn("command: training-only weights 1/0 at every epoch", result["metadata"]["verified"])
+        # A schedule that depends on the unknown epoch count is rejected.
+        with self.assertRaisesRegex(constrained.ConfigurationError, "epoch count is unknown"):
+            self.saved(run_dir=self.without_epochs("no_epochs_schedule", val_weight="0*f", summary=False),
+                       name="no_epochs_schedule_out")
+
+
+MODULUS = 5
+
+
+def write_modular_dataset(folder: Path, reverse_train: bool = False) -> Path:
+    """All x+y mod 5 equations, split over train.txt and val.txt as the generator writes them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [f"<|eos|> {x} + {y} = {(x + y) % MODULUS} <|eos|>" for x in range(MODULUS) for y in range(MODULUS)]
+    train, val = lines[:13], lines[13:]
+    if reverse_train:  # same path, count and seeds; rows in reverse order
+        train = train[::-1]
+    (folder / "train.txt").write_text("\n".join(train) + "\n")
+    (folder / "val.txt").write_text("\n".join(val) + "\n")
+    return folder
+
+
+class TestModularSourceIdentity(unittest.TestCase):
+    """The real modular loader: halves wrapped in GrokkingArithmeticDataset."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.directory.name)
+        cls.data = write_modular_dataset(cls.root / "data")
+        cls.common = ["--device", "cpu", "--num_workers", "0", "--no-progress", "--train_loss_max", "100",
+                      "--probe_steps", "1", "--probe_step_rel", "0.01"]
+        cls.fresh = constrained.main(["--dataset", "modular", "--modulus", str(MODULUS), "--dataset_path",
+                                      str(cls.data), "--augmentation", "none", "--no-compile", "--no-amp",
+                                      "--random_seed", "3", "--epochs", "2", *cls.common,
+                                      "-o", str(cls.root / "fresh")])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+        torch.set_num_threads(cls.old_threads)
+
+    def test_wrapper_is_fingerprinted_and_a_reordered_file_is_rejected(self):
+        baseline = self.root / "fresh" / "baseline"
+        recorded = json.loads((baseline / "summary.json").read_text())["source_fingerprint"]
+        self.assertIsNotNone(recorded)
+        self.assertEqual(recorded["contents"], ["equations+tokenizer"])
+        self.assertEqual(self.fresh["metadata"]["source_identity"], "verified")
+        reloaded = constrained.main(["--baseline_run_dir", str(baseline), *self.common, "--probe_steps", "0",
+                                     "-o", str(self.root / "reloaded")])
+        self.assertEqual(reloaded["metadata"]["source_identity"], "verified")
+        self.assertEqual(reloaded["runs"]["a_as_train_b_as_val"]["baseline"],
+                         self.fresh["runs"]["a_as_train_b_as_val"]["baseline"])
+        write_modular_dataset(self.data, reverse_train=True)
+        try:
+            with self.assertRaisesRegex(constrained.ConfigurationError, "source fingerprint"):
+                constrained.main(["--baseline_run_dir", str(baseline), *self.common,
+                                  "-o", str(self.root / "reordered")])
+        finally:
+            write_modular_dataset(self.data)
+
+
+class TestVersion2EvaluationOrder(unittest.TestCase):
+    """Version 2 evaluates a batch-dependent loss on the same example groups every epoch."""
+
+    def evaluated_batches(self, loss_kind: str, name: str):
+        bundle = toy_bundle()
+        rows_a = {tuple(row.tolist()) for row in bundle.partition_a.tensors[0]}
+        calls = []
+        original = version2.evaluate_partition
+
+        def recording(model, loader, *args, **kwargs):
+            batches = [tuple(tuple(row.tolist()) for row in batch[0]) for batch in loader]
+            if {row for batch in batches for row in batch} == rows_a:
+                calls.append(batches)
+            return original(model, loader, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(version2, "load_dataset_bundle", return_value=bundle), \
+                patch.object(version2, "build_optimizer_and_scheduler", side_effect=optimizer_builder), \
+                patch.object(version2, "_loss_kind", return_value=loss_kind), \
+                patch.object(version2, "evaluate_partition", side_effect=recording):
+            version2.main([*FAST_TRAINING, "--epochs", "4", "--skip_relative_flatness",
+                           "--train_gradient_weight_function", "1", "--val_gradient_weight_function", "0",
+                           "--directions", "a_as_train_b_as_val", "-o", str(Path(directory) / name)])
+            summary = json.loads((Path(directory) / name / "summary.json").read_text())
+        return calls, summary["runs"]["a_as_train_b_as_val"]["data_order"]
+
+    def test_batch_dependent_loss_uses_fixed_groups(self):
+        calls, order = self.evaluated_batches("batch_dependent", "fixed")
+        self.assertGreater(len(calls), 2)
+        self.assertTrue(all(call == calls[0] for call in calls))
+        self.assertEqual(order["evaluation_order"], version2.FIXED_ORDER)
+        self.assertEqual(order["evaluation_loader"], "separate")
+
+    def test_additive_loss_records_the_shared_shuffled_order(self):
+        calls, order = self.evaluated_batches("additive", "shared")
+        self.assertTrue(any(call != calls[0] for call in calls))
+        self.assertEqual(order["evaluation_loader"], "shared with training")
+        self.assertIn("reshuffled", order["evaluation_order"])
+
+
 def counting_partition(correct: int, total: int = 100, batch_size: int = 64):
     """Inputs +-1 with the sign as label, except that ``total - correct`` labels are flipped."""
     inputs = torch.where(torch.arange(total) % 2 == 0, 1.0, -1.0)[:, None]
@@ -593,6 +737,21 @@ class TestBatchLayout(unittest.TestCase):
                 self.assertRaisesRegex(constrained.ConfigurationError, "one process"):
             constrained.batch_layout(loss_kind="batch_dependent", eval_batch_size=64, reference_batch_size=64,
                                      sizes={"a": 128, "b": 128})
+
+
+    def test_reference_says_whether_step_zero_reuses_version2_batches(self):
+        sizes = {"a": 128, "b": 128}
+        additive = constrained.batch_layout(loss_kind="additive", eval_batch_size=7, reference_batch_size=64,
+                                            sizes=sizes, reference_orders=["training order, reshuffled every epoch"])
+        self.assertTrue(additive["step_zero_matches_version2"])
+        fixed = constrained.batch_layout(loss_kind="batch_dependent", eval_batch_size=64, reference_batch_size=64,
+                                         sizes=sizes, reference_orders=[version2.FIXED_ORDER] * 2)
+        self.assertTrue(fixed["step_zero_matches_version2"])
+        for orders in ([version2.FIXED_ORDER, "training order, reshuffled every epoch"], [constrained._MISSING], []):
+            layout = constrained.batch_layout(loss_kind="batch_dependent", eval_batch_size=64,
+                                              reference_batch_size=64, sizes=sizes, reference_orders=orders)
+            self.assertFalse(layout["step_zero_matches_version2"])
+            self.assertTrue(layout["reference"].startswith("step 0, a fresh fixed-order evaluation"))
 
 
 class TestSourceFingerprint(unittest.TestCase):

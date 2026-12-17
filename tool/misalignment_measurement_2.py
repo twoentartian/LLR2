@@ -511,6 +511,25 @@ def _is_diffusion_model(model: nn.Module) -> bool:
     return _diffusion_core(model) is not None
 
 
+FIXED_ORDER = "fixed partition order"
+
+
+def _loss_kind(model: nn.Module, criterion: nn.Module | None) -> str:
+    """How a full-partition loss depends on the batches it is computed in.
+
+    ``additive``: a mean of per-example terms, the same for any grouping.
+    ``batch_dependent``: in-batch negatives (ContrastiveLoss), so the grouping
+    of examples into batches defines the loss. ``stochastic``: the diffusion
+    loss, whose timestep/noise draws are taken batch by batch.
+    """
+    if _is_diffusion_model(model):
+        return "stochastic"
+    # Matched by name: importing NanoCLIP's loss pulls in faiss and lightning.
+    if type(criterion).__name__ == "ContrastiveLoss":
+        return "batch_dependent"
+    return "additive"
+
+
 def _diffusion_transform_description(model: nn.Module) -> str:
     if hasattr(_diffusion_core(model), "q_sample"):
         return "Resize(128), CenterCrop(128), ToTensor (no flip); the model maps [0, 1] to [-1, 1]"
@@ -676,8 +695,7 @@ def _loss_and_correct(
         return loss, correct, int(target.shape[0])
     if _is_diffusion_model(model):
         return model(batch[0]), None, 0
-    # Matched by name: importing NanoCLIP's loss pulls in faiss and lightning.
-    if type(criterion).__name__ == "ContrastiveLoss":
+    if type(criterion).__name__ == "ContrastiveLoss":  # by name, as in _loss_kind
         return _clip_loss_and_correct(model, batch, criterion)
     inputs, target = batch[0], batch[1]
     output = model(inputs)
@@ -2291,6 +2309,7 @@ def _run_direction(
     eval_val_loader: Iterable | None = None,
 ) -> dict[str, Any]:
     """Run one train/val orientation from the same initial state."""
+    evaluation_shared = eval_train_loader is None or eval_train_loader is train_loader
     set_seed(args.random_seed + distributed.rank())
     model.load_state_dict(initial_state, strict=True)
     optimizer, scheduler, _ = build_optimizer_and_scheduler(
@@ -2522,8 +2541,11 @@ def _run_direction(
         "data_order": {
             # Callers that build their own loaders may pass args without it.
             "training_shuffle": getattr(args, "shuffle", False),
-            "training_order": ORDER_RNG if getattr(args, "shuffle", False) else "fixed partition order",
-            "evaluation_and_flatness_order": "fixed partition order",
+            "training_order": ORDER_RNG if getattr(args, "shuffle", False) else FIXED_ORDER,
+            "evaluation_loader": "shared with training" if evaluation_shared else "separate",
+            "evaluation_order": (FIXED_ORDER if not (evaluation_shared and getattr(args, "shuffle", False))
+                                 else "training order, reshuffled every epoch"),
+            "flatness_order": FIXED_ORDER,
         },
         "excluded_source_indices": bundle.excluded_indices.tolist(),
         "model_type": model_type_name,
@@ -2826,7 +2848,12 @@ def main(argv: list[str] | None = None) -> None:
     eval_batch_size = args.eval_batch_size or batch_size
     eval_num_workers = args.num_workers if args.eval_num_workers is None else args.eval_num_workers
     eval_loader_a, eval_loader_b = loader_a, loader_b
-    if eval_batch_size != batch_size or eval_num_workers != args.num_workers or distributed.enabled():
+    # The training loaders reshuffle every epoch. An additive loss has the same
+    # full-partition mean in any order, so evaluation may reuse them; a
+    # batch-dependent or stochastic loss needs the same batches every epoch.
+    order_sensitive = args.shuffle and _loss_kind(model, criterion) != "additive"
+    if (eval_batch_size != batch_size or eval_num_workers != args.num_workers or distributed.enabled()
+            or order_sensitive):
         eval_loader_a = _build_loader(
             bundle.partition_a, eval_batch_size, device=device, num_workers=eval_num_workers,
             seed=args.random_seed + 101, prefetch_factor=args.prefetch_factor,

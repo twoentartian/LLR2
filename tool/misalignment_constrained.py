@@ -48,7 +48,11 @@ Checks
     epoch. Its examples are checked by the ordered source fingerprint that
     version 2 records in summary.json; older runs are reported as unverified.
     Contrastive (Flickr30k) and diffusion losses depend on the batch layout:
-    they run on one process with version 2's evaluation batch size. Version
+    they run on one process with version 2's evaluation batch size. The search
+    evaluates in fixed partition order; when version 2 evaluated such a loss in
+    another order (older runs reused the shuffled training loaders), step 0 is
+    a fresh evaluation and the reference for every change
+    (``evaluation.batch_layout.reference``). Version
     2's command_argv.json is preferred to its space-joined command.txt.
 
 Examples::
@@ -414,7 +418,10 @@ def verify_run(run_dir: Path, run_args: argparse.Namespace, summary: dict[str, A
                  "the reconstructed split differs from split_permutation.pt")
     epochs = run_args.epochs
     if epochs is None:
-        recorded = [run.get("epochs") for run in (_lookup(summary, "runs") or {}).values() if isinstance(run, dict)]
+        runs = summary.get("runs")
+        if not isinstance(runs, dict):
+            runs = {}
+        recorded = [run.get("epochs") for run in runs.values() if isinstance(run, dict)]
         epochs = next((value for value in recorded if value is not None), None)
     ok, reason = training_only_weights(run_args.train_gradient_weight_function,
                                        run_args.val_gradient_weight_function, epochs)
@@ -438,8 +445,11 @@ def verify_source(summary: dict[str, Any], bundle, report: MetadataReport) -> No
         actual = bundle_source_fingerprint(bundle)
     except UnsupportedDataset as error:
         actual, unsupported = None, str(error)
-    if recorded is _MISSING or recorded is None:
+    if recorded is _MISSING:
         report.source_identity = "unverified: the baseline summary has no source_fingerprint (older version 2)"
+    elif recorded is None:
+        report.source_identity = ("unverified: version 2 recorded a null source_fingerprint (it could not "
+                                  "fingerprint this dataset type when the run was made)")
     elif actual is None:
         report.source_identity = f"unverified: no fingerprint for dataset type {unsupported}"
     elif recorded.get("version") != actual["version"]:
@@ -965,13 +975,19 @@ def create_output(output: Path, run_dir: Path | None) -> None:
 
 
 def batch_layout(*, loss_kind: str, eval_batch_size: int, reference_batch_size: int,
-                 sizes: dict[str, int]) -> dict[str, Any]:
+                 sizes: dict[str, int], reference_orders: list[Any] | None = None) -> dict[str, Any]:
     """Check and describe how each half is cut into batches.
 
     An additive loss is the same for any batching. A contrastive loss (in-batch
     negatives) and the diffusion loss (draws taken batch by batch) depend on
-    the batch layout, so they must use version 2's evaluation batches on one
+    the batch layout, so they must use version 2's evaluation batch size on one
     process; a contrastive batch of a single example has zero loss.
+
+    The search always evaluates in fixed partition order. ``reference_orders``
+    are the evaluation orders version 2 recorded for the directions (missing in
+    older runs). Unless all of them are the fixed order, version 2's logged
+    metrics of a non-additive loss came from other batches: step 0 is then a
+    fresh evaluation, and it is the reference for every change reported here.
     """
     world = distributed.world_size()
     if loss_kind != "additive":
@@ -988,9 +1004,21 @@ def batch_layout(*, loss_kind: str, eval_batch_size: int, reference_batch_size: 
             raise ConfigurationError(f"half {side}: a contrastive batch of one example has zero loss "
                                      f"({size} examples in batches of {eval_batch_size}); choose another batch size")
         halves[side] = {"examples": size, "batches": math.ceil(size / eval_batch_size), "last_batch": last}
+    orders = list(reference_orders or [])
+    if loss_kind == "additive":
+        matches, reference = True, "additive loss: any batching gives version 2's full-partition mean"
+    elif orders and all(order == mm2.FIXED_ORDER for order in orders):
+        matches, reference = True, "version 2's fixed-order evaluation batches"
+    else:
+        recorded = sorted({"not recorded (older version 2)" if order is _MISSING else str(order) for order in orders})
+        matches = False
+        reference = ("step 0, a fresh fixed-order evaluation; version 2 evaluated in "
+                     + (", ".join(recorded) or "an unknown order")
+                     + ", so its logged metrics are not comparable")
     return {
         "loss": loss_kind, "batch_size": eval_batch_size, "reference_batch_size": reference_batch_size,
         "world_size": world, "halves": halves,
+        "step_zero_matches_version2": matches, "reference": reference,
         "grouping": ("fixed partition order, consecutive batches" if world == 1 else
                      f"each rank takes positions rank, rank+{world}, ... in batches of {eval_batch_size // world}"),
     }
@@ -1082,15 +1110,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         batch_size = int(getattr(bundle.ml_setup, "default_batch_size", 64) or 64)
     eval_batch_size = run_args.eval_batch_size or batch_size
     reference_batch_size = run_args.reference_eval_batch_size or batch_size
-    if not accuracy_defined:
-        loss_kind = "stochastic"
-    elif type(criterion).__name__ == "ContrastiveLoss":
-        loss_kind = "batch_dependent"
-    else:
-        loss_kind = "additive"
+    loss_kind = mm2._loss_kind(model, criterion)
     layout = batch_layout(loss_kind=loss_kind, eval_batch_size=eval_batch_size,
                           reference_batch_size=reference_batch_size,
-                          sizes={"a": len(bundle.partition_a), "b": len(bundle.partition_b)})
+                          sizes={"a": len(bundle.partition_a), "b": len(bundle.partition_b)},
+                          reference_orders=[_lookup(run_summary, "runs", direction, "data_order", "evaluation_order")
+                                            for direction in directions])
+    if loss_kind != "additive" and not layout["step_zero_matches_version2"]:
+        logger.warning("step 0 is a fresh fixed-order evaluation: %s", layout["reference"])
     eval_workers = run_args.num_workers if run_args.eval_num_workers is None else run_args.eval_num_workers
     loader_backend = resolve_loader_backend(run_args.dataset, run_args.loader_backend)
     clean = describe_augmentation(run_args.dataset, 0)

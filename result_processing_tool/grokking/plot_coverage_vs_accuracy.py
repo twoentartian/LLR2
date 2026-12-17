@@ -45,6 +45,7 @@ LABEL_OFFSETS = {
     "right": (7, 0, "left", "center"),
     "left": (-7, 0, "right", "center"),
     "above": (0, 7, "center", "bottom"),
+    "high_left": (-4, 15, "right", "bottom"),
 }
 # Hand placement of the parameter labels where the two curves cross, per modulus (checked by eye).
 LABEL_OVERRIDES = {
@@ -62,7 +63,18 @@ LABEL_OVERRIDES = {
         ("symmetry_controlled", 100): "right",
         ("symmetry_controlled", 60): "above_left",
     },
+    297: {
+        ("random", 35): "below_right",
+        ("random", 40): "high_left",
+        ("symmetry_controlled", 90): "left",
+        ("symmetry_controlled", 80): "above_left",
+    },
+    597: {
+        ("random", 30): "left",
+        ("symmetry_controlled", 100): "left",
+    },
 }
+CONFUSION_COLOR = "#8a8984"
 
 
 def load_mask(run_dir: Path, m: int) -> np.ndarray:
@@ -74,11 +86,14 @@ def load_mask(run_dir: Path, m: int) -> np.ndarray:
     return mask
 
 
-def classify_phase(train_acc: float, val_acc: float, val_at_t95: float) -> str:
-    """Paper Appendix D, Table 3. t95 = first epoch with train accuracy >= 95%."""
+def classify_phase(train_acc: float, val_reached: bool, val_at_t95: float) -> str:
+    """Paper Appendix D, Table 3. t95 = first epoch with train accuracy >= 95%.
+
+    val_reached: final validation accuracy >= 95% (or, for an early-stopped run, the
+    logged validation accuracy reached 95%; see summarize_run)."""
     if train_acc < 0.95:
         return "confusion"
-    if val_acc < 0.95:
+    if not val_reached:
         return "memorization"
     return "comprehension" if val_at_t95 >= 0.5 else "grokking"
 
@@ -106,7 +121,14 @@ def summarize_run(run_dir: Path, m: int) -> dict | None:
     train_above = log["training_accuracy"].to_numpy() >= 0.95
     t95 = int(train_above.argmax()) if train_above.any() else None
     val_at_t95 = float(log["validation_accuracy"].iloc[t95]) if t95 is not None else np.nan
-    phase = classify_phase(float(correct[train].mean()), float(correct[val].mean()), val_at_t95)
+    # Runs launched with --early_stop_val_accuracy stop right at the threshold, and re-evaluating
+    # the saved model (final_correct_position.csv) can land a hair below it (0.949 vs 0.950).
+    # For those runs "final val >= 95%" means "the logged val accuracy reached 95%".
+    command = (run_dir / "command.txt").read_text() if (run_dir / "command.txt").exists() else ""
+    early_stop = "--early_stop_val_accuracy" in command
+    val_acc = float(correct[val].mean())
+    val_reached = bool(above.any()) if early_stop else val_acc >= 0.95
+    phase = classify_phase(float(correct[train].mean()), val_reached, val_at_t95)
     symmetric = match.group(2) is not None
     return {
         "sweep": "symmetry_controlled" if symmetric else "random",
@@ -117,13 +139,15 @@ def summarize_run(run_dir: Path, m: int) -> dict | None:
         "same_partition_ratio": float(np.mean(train[iu] == train.T[iu])),
         "coverage": float((train | train.T).sum() / m**2),
         "train_acc": float(correct[train].mean()),
-        "val_acc": float(correct[val].mean()),
+        "val_acc": val_acc,
         "val_frac_mirror_in_train": float((val & train.T).sum() / val.sum()),
         "val_acc_mirror_in_train": float(correct[val & train.T].mean()) if (val & train.T).any() else np.nan,
         "val_acc_no_mirror": float(correct[no_mirror].mean()),
         "epoch_val_acc_095": int(epochs[above.argmax()]) if above.any() else np.nan,
         "epoch_train_acc_095": int(epochs[t95]) if t95 is not None else np.nan,
         "val_acc_at_train_095": val_at_t95,
+        "early_stop": early_stop,
+        "epochs_run": int(epochs[-1]) + 1,
         "phase": phase,
     }
 
@@ -136,9 +160,16 @@ def plot_panel(ax, df: pd.DataFrame, column: str, title: str, band: tuple[float,
         ("symmetry_controlled", SYMM_COLOR, "s", "Symmetry-controlled, 50% train\n(label r: same-partition ratio %)", "r={}"),
     )
     for sweep, color, marker, label, fmt in specs:
-        sub = df[df["sweep"] == sweep]
-        if sub.empty:
+        sub_all = df[df["sweep"] == sweep]
+        if sub_all.empty:
             continue
+        # Confusion runs (train acc < 95%) never fit the training set, so they say nothing about
+        # generalization: draw them as grey crosses and leave them out of the seed means.
+        confused = sub_all["phase"] == "confusion"
+        sub = sub_all[~confused]
+        if confused.any():
+            ax.scatter(sub_all.loc[confused, "coverage"], sub_all.loc[confused, column], s=18, marker="x",
+                       color=CONFUSION_COLOR, linewidths=0.9, zorder=3)
         mean = sub.groupby("param").agg(coverage=("coverage", "mean"), y=(column, "mean")).sort_values("coverage")
         ax.scatter(sub["coverage"], sub[column], s=16, marker=marker, facecolors="none",
                    edgecolors=color, linewidths=0.8, alpha=0.75, zorder=3)
@@ -196,11 +227,17 @@ def main() -> None:
     handles, labels = axes[0].get_legend_handles_labels()
     handles.append(plt.Line2D([], [], ls="none", marker="o", mfc="none", mec="#8a8984", ms=4))
     labels.append(f"hollow: individual seeds ({n_seeds}/config)\nfilled: seed mean")
+    if (df["phase"] == "confusion").any():
+        handles.append(plt.Line2D([], [], ls="none", marker="x", color=CONFUSION_COLOR, ms=4))
+        labels.append("Confusion run (train acc < 95%),\nexcluded from the mean")
     handles.append(plt.Rectangle((0, 0), 1, 1, color=BAND_COLOR))
     labels.append(f"coverage {args.band[0]:.3f}-{args.band[1]:.3f}")
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.01), ncol=4, fontsize=6.5,
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.01), ncol=len(handles) if len(handles) <= 4 else 3, fontsize=6.5,
                frameon=False, handlelength=1.8, columnspacing=1.4)
-    fig.suptitle(f"x+y mod {args.modulus}", fontsize=10, y=1.02)
+    title = f"x+y mod {args.modulus}"
+    if df["early_stop"].any():
+        title += "  (runs stop once val acc reaches 0.95, so grokked runs end near 0.95)"
+    fig.suptitle(title, fontsize=10, y=1.02)
     for ext in ("pdf", "png"):
         fig.savefig(out / f"{stem}.{ext}", dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)

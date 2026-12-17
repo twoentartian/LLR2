@@ -16,8 +16,8 @@ BD3-LM logs it as next_token_accuracy_gap. The MDLM runs predate that column:
 their finals come from a separate check on the final models (4096 shared
 (window, position) pairs, NEXT_TOKEN_CHECK below).
 
-Pythia and block 1 with every token masked have two seeds (42, 43) where the
-second exists; seed 42 is drawn heavy, seed 43 light.
+Pythia and block 1 with every token masked have up to three seeds (42, 43,
+44); seed 42 is drawn heavy, the others light.
 """
 import argparse
 import csv
@@ -33,7 +33,7 @@ DIRECTION_LABEL = {"a_as_train_b_as_val": "A trained, B ascended", "b_as_train_a
 SIZES = ("0.1M", "1M", "10M")
 SIZE_TAG = {"0.1M": "half100k", "1M": "half1m", "10M": "half10m"}
 BD3_EPOCHS = {"0.1M": "1540epoch", "1M": "163epoch", "10M": "163epoch"}
-SEEDS = (42, 43)
+SEEDS = (42, 43, 44)
 BLOCKS = (1, 4, 16, 64, 512)
 
 # Final next-token gaps of the MDLM runs (A trained / B trained), from the
@@ -87,7 +87,7 @@ def runs(root):
     return found
 
 
-SEED_WEIGHT = {42: dict(linewidth=2), 43: dict(linewidth=1.1, alpha=0.6)}
+SEED_WEIGHT = {42: dict(linewidth=2), 43: dict(linewidth=1.1, alpha=0.6), 44: dict(linewidth=1.1, alpha=0.6)}
 
 
 def style(label, seed):
@@ -104,6 +104,13 @@ def legend_name(label, seed):
     if label == "Block 512":
         return "Block 512 (= MDLM)"
     return label
+
+
+def legend_group(label, seed):
+    """Curve legend entry: seed 42 on its own, the lighter seeds together."""
+    if label in ("Pythia", "Block 1, all masked") and seed != 42:
+        return f"{label} (seeds 43, 44)"
+    return legend_name(label, seed)
 
 
 def axes_style(ax):
@@ -147,7 +154,7 @@ def plot_curves(found, root, output):
             for key in [*order, *pythia]:
                 run, gap_column = found[key]
                 steps, gaps = curve(run, direction, gap_column)
-                ax.plot(steps, gaps, label=legend_name(key[0], key[2]), **style(key[0], key[2]))
+                ax.plot(steps, gaps, label=legend_group(key[0], key[2]), **style(key[0], key[2]))
             mdlm = root / "mdlm_tinystory" / MDLM_RUNS[panel]
             steps, gaps = curve(mdlm, direction, "abs_accuracy_gap")
             ax.plot(steps, gaps, label="MDLM run: masked-token gap (averaged over mask rates)", **MASKED_STYLE)
@@ -173,8 +180,8 @@ def plot_curves(found, root, output):
     for ax in grid.flat:
         for handle, label in zip(*ax.get_legend_handles_labels()):
             collected.setdefault(label, handle)
-    wanted = ["Pythia (seed 42)", "Pythia (seed 43)", "Block 1, all masked (seed 42)",
-              "Block 1, all masked (seed 43)", "Block 1", "Block 4",
+    wanted = ["Pythia (seed 42)", "Pythia (seeds 43, 44)", "Block 1, all masked (seed 42)",
+              "Block 1, all masked (seeds 43, 44)", "Block 1", "Block 4",
               "Block 16", "Block 64", "Block 512 (= MDLM)", "MDLM run: masked-token gap (averaged over mask rates)",
               "MDLM run: masked-token gap at 5% masked", CHECK_LABEL]
     labels = [label for label in wanted if label in collected]
@@ -198,9 +205,9 @@ def final_values(found):
         rows.append((legend_name(label, seed), size, seed, f"{run.parent.name}/{run.name}", *gaps))
     for (label, size), gaps in NEXT_TOKEN_CHECK.items():
         rows.append((label, size, 42, "separate next-token check on the final models", *gaps))
-    order = {"Pythia (seed 42)": 0, "Pythia (seed 43)": 1, "Block 1, all masked (seed 42)": 2,
-             "Block 1, all masked (seed 43)": 3}
-    rows.sort(key=lambda r: (SIZES.index(r[1]), order.get(r[0], 4), r[0]))
+    order = {legend_name(label, seed): rank for rank, (label, seed) in
+             enumerate((label, seed) for label in ("Pythia", "Block 1, all masked") for seed in SEEDS)}
+    rows.sort(key=lambda r: (SIZES.index(r[1]), order.get(r[0], len(order)), r[0]))
     return rows
 
 
@@ -208,7 +215,7 @@ PYTHIA_X = 0.25  # its own column, left of block 1
 
 
 def plot_by_block_size(found, rows, output):
-    figure, grid = plt.subplots(1, 2, figsize=(11.5, 5.2), sharey=True)
+    figure, grid = plt.subplots(1, 2, figsize=(11.5, 5.6), sharey=True)
     lookup = {(r[0], r[1]): r[4:] for r in rows}
     hollow = dict(markerfacecolor=SURFACE, markeredgewidth=2, linestyle="none")
     for column, direction in enumerate(DIRECTIONS):
@@ -238,7 +245,7 @@ def plot_by_block_size(found, rows, output):
             if ("MDLM", size) in lookup and (legend_name("Block 512", 42), size) in lookup:
                 ax.plot([512], [lookup[("MDLM", size)][column]], marker="o", markersize=8,
                         markeredgecolor=color, **hollow, zorder=3)
-            for seed, filled in ((42, True), (43, False)):
+            for seed, filled in ((42, True), (43, False), (44, False)):
                 name = legend_name("Block 1, all masked", seed)
                 if (name, size) in lookup:
                     ax.plot([1], [lookup[(name, size)][column]], marker="D", markersize=8,
@@ -269,13 +276,13 @@ def plot_by_block_size(found, rows, output):
         Line2D([], [], color=AUTOREGRESSIVE, marker="D", markersize=7, linestyle="none",
                label="Block 1, all masked, seed 42"),
         Line2D([], [], color=AUTOREGRESSIVE, marker="D", markersize=7, markerfacecolor=SURFACE,
-               markeredgewidth=2, linestyle="none", label="Block 1, all masked, seed 43"),
+               markeredgewidth=2, linestyle="none", label="Block 1, all masked, seeds 43, 44"),
     ]
-    figure.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize=9.5,
+    figure.legend(handles=handles, loc="lower center", ncol=3, frameon=False, fontsize=9.5,
                   bbox_to_anchor=(0.5, 0.0))
     figure.suptitle("Final next-token accuracy gap against block size, with Pythia at the same data size",
                     color=INK, fontsize=12.5, x=0.01, ha="left")
-    figure.tight_layout(rect=(0, 0.11, 1, 0.96))
+    figure.tight_layout(rect=(0, 0.15, 1, 0.96))
     for suffix in ("pdf", "png"):
         figure.savefig(output / f"tinystories_diffusion_gap_by_block_size.{suffix}", dpi=200, facecolor=SURFACE)
     plt.close(figure)

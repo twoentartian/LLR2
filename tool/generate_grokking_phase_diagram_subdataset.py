@@ -106,6 +106,7 @@ def generate_master_dataset(
     operand_length: int | None,
     random_seed: int | None,
     noise_fraction: float = 0.0,
+    noise_mode: str = "random",
 ) -> Path:
     """Generate a complete master dataset through the repository API."""
 
@@ -126,6 +127,7 @@ def generate_master_dataset(
         operand_length,
         seed=random_seed,
         noise_fraction=noise_fraction,
+        noise_mode=noise_mode,
     )
     # ``generate_dataset`` now uses a short, stable ``dataset`` directory to
     # avoid Windows MAX_PATH failures.  Keep the legacy name-based fallback so
@@ -149,9 +151,11 @@ def dataset_dir_name(
     train_pct: float,
     split_type: str,
     noise_fraction: float = 0.0,
+    noise_mode: str = "random",
 ) -> str:
     train_text = f"{train_pct:g}"
-    noise_text = f"_noisefrac{noise_fraction:g}" if noise_fraction > 0 else ""
+    noise_tag = "noisemap" if noise_mode == "mapping" else "noisefrac"
+    noise_text = f"_{noise_tag}{noise_fraction:g}" if noise_fraction > 0 else ""
     return f"modulus{size}_x^y_mod_{fixed_label_modulus}_train{train_text}_{split_type}{noise_text}_prefix"
 
 
@@ -161,9 +165,11 @@ def result_dir_name(
     train_pct: float,
     split_type: str,
     noise_fraction: float = 0.0,
+    noise_mode: str = "random",
 ) -> str:
     train_text = f"{train_pct:g}"
-    noise_text = f"_noisefrac{noise_fraction:g}" if noise_fraction > 0 else ""
+    noise_tag = "noisemap" if noise_mode == "mapping" else "noisefrac"
+    noise_text = f"_{noise_tag}{noise_fraction:g}" if noise_fraction > 0 else ""
     return f"x^y_mod_{fixed_label_modulus}_size{size}_train{train_text}_{split_type}{noise_text}_phase_diagram"
 
 
@@ -495,6 +501,7 @@ def prepare_prefixes(
     train_pct: float,
     split_type: str,
     noise_fraction: float = 0.0,
+    noise_mode: str = "random",
 ) -> list[dict]:
     """Create every prefix and return manifest entries."""
 
@@ -503,7 +510,7 @@ def prepare_prefixes(
     sizes = tuple(sorted(set(sizes)))
     directories = {
         size: datasets_root / dataset_dir_name(
-            size, fixed_label_modulus, train_pct, split_type, noise_fraction
+            size, fixed_label_modulus, train_pct, split_type, noise_fraction, noise_mode
         )
         for size in sizes
     }
@@ -541,6 +548,7 @@ def prepare_prefixes(
             "master_validation_examples": val_total,
             "tokenizer_source": str(tokenizer_source),
             "noise_fraction": noise_fraction,
+            "noise_mode": noise_mode,
         }
         (directory / "prefix_metadata.json").write_text(
             json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
@@ -559,6 +567,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--modulus", type=int, default=1997, help="Fixed label modulus of the master dataset")
     parser.add_argument("--train-pct", type=float, default=50.0)
     parser.add_argument("--noise_fraction","--noise",type=float,default=0.0,help="Fraction of generated master examples whose answer is replaced by a different random answer (0 to 1)",)
+    parser.add_argument("--noise_mode","--noise-mode",choices=("random","mapping"),default="random",help="random: each noisy answer is an independent different answer; mapping: one random fixed-point-free permutation of the answers is applied to every noisy example",)
     parser.add_argument("--split-type", default="random")
     parser.add_argument("--operand-length", type=int, default=None)
     parser.add_argument("--random-seed", type=int, default=None)
@@ -665,6 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             operand_length=args.operand_length,
             random_seed=args.random_seed,
             noise_fraction=args.noise_fraction,
+            noise_mode=args.noise_mode,
         )
     else:
         source_master = requested_master
@@ -679,6 +689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_pct=args.train_pct,
         split_type=args.split_type,
         noise_fraction=args.noise_fraction,
+        noise_mode=args.noise_mode,
     )
     phase_script = args.phase_script.expanduser().resolve()
     if not phase_script.is_file():
@@ -698,7 +709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             train_examples=entry["train_examples"],
         )
         result_dir = output_root / "results" / result_dir_name(
-            plan.size, args.modulus, args.train_pct, args.split_type, args.noise_fraction
+            plan.size, args.modulus, args.train_pct, args.split_type, args.noise_fraction, args.noise_mode
         )
         entry.update(
             {

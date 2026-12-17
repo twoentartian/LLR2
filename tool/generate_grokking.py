@@ -221,6 +221,7 @@ def generate_dataset(
     seed=None,
     chessboard_transpose_ratio=100.0,
     noise_fraction=0.0,
+    noise_mode="random",
 ):
     normalized_expression = normalize_expression(expression, modulus)
     train_dataset, val_dataset = ArithmeticDataset.splits(
@@ -232,6 +233,7 @@ def generate_dataset(
         seed=seed,
         chessboard_transpose_ratio=chessboard_transpose_ratio,
         noise_fraction=noise_fraction,
+        noise_mode=noise_mode,
     )
     # Keep the generated dataset under a deliberately short, stable path.
     # Dataset names contain timestamps, expressions and noise settings; using
@@ -254,6 +256,7 @@ def generate_dataset(
         "seed": seed,
         "chessboard_transpose_ratio": chessboard_transpose_ratio,
         "noise_fraction": noise_fraction,
+        "noise_mode": noise_mode,
         "train_examples": len(train_dataset),
         "validation_examples": len(val_dataset),
     }

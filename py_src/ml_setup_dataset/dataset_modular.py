@@ -188,6 +188,7 @@ class ArithmeticDataset:
         seed: Optional[int] = None,
         chessboard_transpose_ratio: float = 100.0,
         noise_fraction: float = 0.0,
+        noise_mode: str = "random",
     ):
         """
         Creates training and validation datasets
@@ -200,6 +201,9 @@ class ArithmeticDataset:
             transpose is assigned to the same partition
         :param noise_fraction: fraction of randomly selected examples whose RHS
             is replaced by a different randomly selected RHS
+        :param noise_mode: "random" draws an independent wrong RHS per noisy
+            example; "mapping" draws one random fixed-point-free permutation of
+            the RHS values and replaces each noisy RHS y with permutation(y)
         :returns: (train_dataset, validation_dataset)
         """
 
@@ -215,6 +219,7 @@ class ArithmeticDataset:
             train_split_type,
             chessboard_transpose_ratio,
             noise_fraction,
+            noise_mode,
         )
         eqs_train, eqs_val = cls.make_data(
             operator,
@@ -225,6 +230,7 @@ class ArithmeticDataset:
             train_pct=train_pct,
             chessboard_transpose_ratio=chessboard_transpose_ratio,
             noise_fraction=noise_fraction,
+            noise_mode=noise_mode,
         )
 
         train_ds = cls(ds_name, eqs_train, modulus, train=True)
@@ -447,6 +453,7 @@ class ArithmeticDataset:
         split_type,
         chessboard_transpose_ratio=100.0,
         noise_fraction: float = 0.0,
+        noise_mode: str = "random",
     ) -> str:
         operator, noise_level = cls._get_operator_and_noise_level(operator)
         if operator in VALID_OPERATORS:
@@ -460,7 +467,8 @@ class ArithmeticDataset:
         if noise_level > 0:
             ds_name += f"_noise{noise_level}"
         if noise_fraction > 0:
-            ds_name += f"_noisefrac{noise_fraction:g}"
+            noise_tag = "noisemap" if noise_mode == "mapping" else "noisefrac"
+            ds_name += f"_{noise_tag}{noise_fraction:g}"
         ds_name += datetime.now().strftime("_%Y-%m-%d_%H-%M-%S")
         ds_name = ds_name.replace("**", "^")
         ds_name = ds_name.replace("*", "")
@@ -499,6 +507,41 @@ class ArithmeticDataset:
             data[target_index] = data[target_index].split(" = ", 1)[0] + " = " + random_answer
 
     @classmethod
+    def _apply_mapping_label_noise(cls, data, noise_count, rng):
+        """Replace selected RHS values y with mapping[y] for one random derangement.
+
+        The noisy rows are chosen exactly as in ``_apply_random_label_noise``
+        (same rng call first), so a fixed seed corrupts the same rows in both
+        modes; only the replacement answers differ.
+        """
+
+        if noise_count <= 0:
+            return
+        if noise_count > len(data):
+            raise ValueError("noise count cannot exceed the number of examples")
+        target_indices = rng.choice(len(data), size=noise_count, replace=False)
+        answers = [equation.split(" = ", 1)[1] for equation in data]
+        unique_answers = list(dict.fromkeys(answers))
+        if len(unique_answers) < 2:
+            raise ValueError("Could not construct a fixed-point-free answer mapping")
+        values = sorted(unique_answers, key=lambda a: (len(a), a))
+        while True:  # rejection sampling gives a uniform derangement (accept rate ~1/e)
+            perm = rng.permutation(len(values))
+            if not np.any(perm == np.arange(len(values))):
+                break
+        mapping = {values[i]: values[int(perm[i])] for i in range(len(values))}
+        for target_index in target_indices:
+            target_index = int(target_index)
+            data[target_index] = data[target_index].split(" = ", 1)[0] + " = " + mapping[answers[target_index]]
+        return mapping
+
+    @classmethod
+    def _apply_label_noise(cls, data, noise_count, rng, noise_mode="random"):
+        if noise_mode == "mapping":
+            return cls._apply_mapping_label_noise(data, noise_count, rng)
+        return cls._apply_random_label_noise(data, noise_count, rng)
+
+    @classmethod
     def make_data(
         cls,
         operator,
@@ -510,11 +553,14 @@ class ArithmeticDataset:
         train_pct: float = 0.5,
         chessboard_transpose_ratio: float = 100.0,
         noise_fraction: float = 0.0,
+        noise_mode: str = "random",
     ) -> tuple[List[str], List[str]]:
         cls._validate_chessboard_transpose_ratio(train_split_type, chessboard_transpose_ratio)
         operator, noise_level = cls._get_operator_and_noise_level(operator)
         if not math.isfinite(noise_fraction) or not 0 <= noise_fraction <= 1:
             raise ValueError("noise_fraction must be between 0 and 1")
+        if noise_mode not in ("random", "mapping"):
+            raise ValueError("noise_mode must be 'random' or 'mapping'")
         data, data_table = None, None
         if operator not in ["sort", "reverse", "copy"]:
             data, data_table = cls._make_binary_operation_data(operator, modulus)
@@ -567,8 +613,8 @@ class ArithmeticDataset:
 
             if noise_fraction > 0:
                 all_eqs = train_eqs + val_eqs
-                cls._apply_random_label_noise(
-                    all_eqs, round(len(all_eqs) * noise_fraction), rng
+                cls._apply_label_noise(
+                    all_eqs, round(len(all_eqs) * noise_fraction), rng, noise_mode
                 )
                 train_len = len(train_eqs)
                 train_eqs, val_eqs = all_eqs[:train_len], all_eqs[train_len:]
@@ -584,7 +630,7 @@ class ArithmeticDataset:
                     raise ValueError("use either _noisy_N or noise_fraction, not both")
                 noise_count = round(len(data) * noise_fraction)
             if noise_count > 0:
-                cls._apply_random_label_noise(data, noise_count, rng)
+                cls._apply_label_noise(data, noise_count, rng, noise_mode if noise_fraction > 0 else "random")
 
             train_rows, _ = cls.calc_split_len(train_pct, len(data))
             train_eqs = data[:train_rows]

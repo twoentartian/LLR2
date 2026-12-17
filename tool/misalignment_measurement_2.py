@@ -43,6 +43,14 @@ model compilation is enabled. Epoch weights are tensor inputs, so changing
 them does not trigger recompilation. --no-compile-gradient-combination keeps
 the original eager calculation; compilation failures also fall back to it.
 
+In the normalized two-sided update, BatchNorm running statistics are restored
+after every val (ascended) forward (``--freeze_bn_on_ascent``, the default), so
+they follow the train half only. Before this, they averaged both halves while
+the weights fit only the train half, and evaluating with them understated the
+train accuracy and the gap late in training (e.g. ResNet-18 on CIFAR-10 with
+Adam at lr 5e-4, wd 0: train accuracy 0.98 -> 0.54).
+``--no-freeze_bn_on_ascent`` restores that behaviour.
+
 The normalized two-sided update accepts arithmetic gradient-weight expressions
 in the variable ``f`` (the normalized epoch fraction). The defaults are the
 constant expressions ``0.5`` and ``0.5`` for train and val respectively.
@@ -99,6 +107,7 @@ from misalignment.tokenizer_stats import TOKENIZER_RATIO_FIELDS, TokenizerOutput
 from misalignment.token_norms import TokenNormMonitor, TokenNormRecorder
 from misalignment.gradient_geometry import GRADIENT_GEOMETRY_FIELDS, GradientGeometryAccumulator
 from misalignment.gradient_combination import NormalizedGradientCombiner, combine_normalized_gradient_tensors
+from misalignment.batch_norm import BatchNormFreezer, batch_norm_running_buffers
 from misalignment.dali_loader import (
     DaliImageNetLoader, close_dali_loaders, loader_runtime_info, resolve_loader_backend,
 )
@@ -1373,8 +1382,13 @@ def train_normalized_two_sided(
     final_metrics_callback: Callable[[LossMetrics, LossMetrics], None] | None = None,
     eval_last_10_percent: bool = False,
     gradient_accumulate_every: int = 1,
+    freeze_bn_on_ascent: bool = True,
 ) -> list[dict[str, float]]:
     """Run the normalized train-descent/val-ascent update from initialization.
+
+    With ``freeze_bn_on_ascent`` the BatchNorm running statistics are restored
+    after each val forward, so they follow the train half only; the weights
+    and gradients are the same either way.
 
     With ``gradient_accumulate_every=k`` the raw train and val gradients of
     ``k`` consecutive paired microbatches are averaged (weighted by examples)
@@ -1401,6 +1415,7 @@ def train_normalized_two_sided(
     first_eval_epoch = _epoch_evaluation_start(epochs, eval_last_10_percent)
     rows: list[dict[str, float]] = []
     geometry_rows: list[dict[str, float | str]] = []
+    bn_freezer = BatchNormFreezer(model, enabled=freeze_bn_on_ascent)
     geometry_sample_epochs = _gradient_geometry_sample_epochs(epochs)
     optimization_fields = [
         "epoch", "evaluated", "loss_a", "loss_b", "train_accuracy", "val_accuracy", "mean_loss",
@@ -1471,12 +1486,13 @@ def train_normalized_two_sided(
                 count_b = 0
             else:
                 batch_b = _move_batch(raw_b, device)
-                val_gradients = _compute_batch_gradients(
-                    model, batch_b, criterion, device=device, modular=modular,
-                    eq_position=eq_position, parameters=parameters,
-                    amp_enabled=amp_enabled, amp_dtype=amp_dtype, scaler=scaler,
-                    loss_total=val_loss_total,
-                )
+                with bn_freezer.frozen():
+                    val_gradients = _compute_batch_gradients(
+                        model, batch_b, criterion, device=device, modular=modular,
+                        eq_position=eq_position, parameters=parameters,
+                        amp_enabled=amp_enabled, amp_dtype=amp_dtype, scaler=scaler,
+                        loss_total=val_loss_total,
+                    )
                 count_b = int(batch_b["text"].shape[0] if modular else batch_b[0].shape[0])
                 training_example_counts[1] += count_b
             batches += 1
@@ -2047,6 +2063,10 @@ def parse_args() -> argparse.Namespace:
         default="normalized_two_sided",
         help="normalized train-descent/val-ascent update, raw train-val difference, or the previous symmetric objective",
     )
+    parser.add_argument("--freeze_bn_on_ascent", action=argparse.BooleanOptionalAction, default=True,
+                        help="normalized_two_sided only: restore BatchNorm running statistics after each val "
+                             "(ascended) forward, so they follow the train half (default); "
+                             "--no-freeze_bn_on_ascent averages both halves in, as before this option")
     parser.add_argument("--modulus", type=int, default=None)
     parser.add_argument(
         "--split_seed", type=int, default=None,
@@ -2373,6 +2393,7 @@ def _run_direction(
                 final_metrics_callback=retain_final_metrics,
                 eval_last_10_percent=getattr(args, "eval_last_10_percent", False),
                 gradient_accumulate_every=getattr(args, "gradient_accumulate_every", 1),
+                freeze_bn_on_ascent=getattr(args, "freeze_bn_on_ascent", True),
             )
         else:
             rows = train_symmetric_objective(
@@ -2940,6 +2961,8 @@ def main() -> None:
         "random_seed": args.random_seed,
         "permutation_file": "split_permutation.pt",
         "loader_backend": loader_backend,
+        "freeze_bn_on_ascent": bool(args.freeze_bn_on_ascent and args.objective == "normalized_two_sided"
+                                    and batch_norm_running_buffers(model)),
         **({"clip_pretrained_encoders": bool(args.clip_pretrained)} if bundle.collate_fn is not None else {}),
         **({"diffusion": {
             "transform": _diffusion_transform_description(bundle.ml_setup.model),

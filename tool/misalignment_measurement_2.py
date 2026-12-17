@@ -2033,8 +2033,9 @@ def _git_provenance() -> dict[str, Any]:
     return provenance
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Measure symmetric train/validation misalignment.")
+def build_parser(description: str = "Measure symmetric train/validation misalignment.") -> argparse.ArgumentParser:
+    """All options of this script; misalignment_constrained.py extends them."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "--dataset",
         "--dataset_type",
@@ -2229,7 +2230,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--m_d_model", type=int, default=None)
     parser.add_argument("--m_context_len", type=int, default=None)
     parser.add_argument("--m_pos_encoding", choices=["default", "trainable"], default=None)
-    return parser.parse_args()
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
 
 
 def _run_direction(
@@ -2691,8 +2696,9 @@ def _resolve_criterion(preset_criterion: nn.Module | None, label_smoothing: floa
     return nn.CrossEntropyLoss(label_smoothing=label_smoothing)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    """Run the measurement; ``argv`` defaults to the command line."""
+    args = parse_args(argv)
     distributed_device = distributed.initialize(use_cpu=args.device == "cpu")
     if args.relative_flatness is None:
         args.relative_flatness = not distributed.enabled()

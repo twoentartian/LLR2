@@ -2,7 +2,7 @@
 # Anti-grokking same-partition-ratio sweep + random-split train-percentage sweep
 # for x+y mod MOD, each config repeated over 3 seeds.
 #
-# Normally called through tool/run_grokking_mod{97,197,597}.sh.
+# Normally called through tool/run_grokking_mod{97,197,297,597}.sh.
 #
 # Mirrors the mod-97 result folders on the share:
 #   grokking/anti_grokking/x+y_mod_97_train50_chessboard_random_ratio_*

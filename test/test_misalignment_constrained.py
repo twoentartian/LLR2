@@ -1,24 +1,28 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from fractions import Fraction
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import ConcatDataset, DataLoader, Subset, TensorDataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tool"))
 import misalignment_constrained as constrained
 import misalignment_measurement_2 as version2
+from misalignment.source_fingerprint import UnsupportedDataset, bundle_source_fingerprint
 
 CPU = torch.device("cpu")
 FAST_TRAINING = ["--dataset", "mnist", "--device", "cpu", "--num_workers", "0", "--no-compile", "--no-amp",
@@ -26,11 +30,13 @@ FAST_TRAINING = ["--dataset", "mnist", "--device", "cpu", "--num_workers", "0", 
                  "--batch_size", "4"]
 
 
-def toy_bundle():
+def toy_bundle(reorder: bool = False):
     generator = torch.Generator().manual_seed(17)
     inputs = torch.randn(10, 2, generator=generator)
     a = TensorDataset(inputs, torch.arange(10) % 2)
     b = TensorDataset(inputs * 1.5 + 0.3, 1 - torch.arange(10) % 2)
+    if reorder:  # same length and positions, rows reversed
+        a = TensorDataset(*(tensor.flip(0) for tensor in a.tensors))
     torch.manual_seed(5)
     model = nn.Sequential(nn.Linear(2, 4), nn.BatchNorm1d(4), nn.Dropout(.2), nn.Linear(4, 2))
     return version2.DatasetBundle(
@@ -113,7 +119,7 @@ def uneven_shard_worker(rank, init_method):
 
 
 class ScriptedPasses:
-    """Replaces partition_pass with a fixed sequence of (loss, accuracy) results."""
+    """Replaces partition_pass with a fixed sequence of (loss, accuracy) results, counted over 100 units."""
 
     def __init__(self, parameters, script):
         self.parameters = parameters
@@ -124,7 +130,9 @@ class ScriptedPasses:
         gradients = None
         if parameters is not None:
             gradients = [torch.ones_like(parameter) for parameter in parameters]
-        return constrained.PassResult(loss=loss, accuracy=accuracy, examples=10, gradients=gradients)
+        correct = round(accuracy * 100)
+        return constrained.PassResult(loss=loss, accuracy=correct / 100, examples=100, gradients=gradients,
+                                      correct=correct, units=100)
 
 
 class TestPartitionPasses(unittest.TestCase):
@@ -382,7 +390,7 @@ class TestEndToEnd(unittest.TestCase):
         torch.set_num_threads(1)
         cls.directory = tempfile.TemporaryDirectory()
         cls.root = Path(cls.directory.name)
-        cls.fresh = cls.root / "fresh"
+        cls.fresh = cls.root / "fresh run"  # a space: command_argv.json keeps the path intact
         cls.bundle = toy_bundle()
         with patch.object(version2, "load_dataset_bundle", return_value=cls.bundle), \
              patch.object(version2, "build_optimizer_and_scheduler", side_effect=optimizer_builder):
@@ -452,13 +460,14 @@ class TestEndToEnd(unittest.TestCase):
             self.saved(run_dir=corrupted, name="split_mismatch")
         weighted = self.root / "weighted"
         shutil.copytree(self.fresh / "baseline", weighted)
-        command = (weighted / "command.txt").read_text()
-        (weighted / "command.txt").write_text(command.replace("--val_gradient_weight_function 0",
-                                                              "--val_gradient_weight_function 0.2"))
+        command = json.loads((weighted / "command_argv.json").read_text())
+        argv = command["argv"]
+        argv[len(argv) - 1 - argv[::-1].index("--val_gradient_weight_function") + 1] = "0.2"
+        (weighted / "command_argv.json").write_text(json.dumps(command))
         with self.assertRaisesRegex(constrained.ConfigurationError, "1/0"):
             self.saved(run_dir=weighted, name="weights_mismatch")
         with self.assertRaisesRegex(constrained.ConfigurationError, "outside"):
-            self.saved(name="fresh/baseline/inside")
+            self.saved(name="fresh run/baseline/inside")
 
     def test_missing_metadata_is_reported(self):
         stripped = self.root / "stripped"
@@ -467,6 +476,228 @@ class TestEndToEnd(unittest.TestCase):
         summary = self.saved("--probe_steps", "0", run_dir=stripped, name="no_summary")
         self.assertIn("summary.json", summary["metadata"]["missing"])
         self.assertIn("split_permutation.pt", summary["metadata"]["verified"])
+        self.assertTrue(summary["metadata"]["source_identity"].startswith("unverified"))
+
+    def test_source_identity_is_verified_and_a_same_length_reorder_is_rejected(self):
+        self.assertEqual(self.fresh_summary["metadata"]["source_identity"], "verified")
+        with patch.object(version2, "load_dataset_bundle", return_value=toy_bundle(reorder=True)), \
+                self.assertRaisesRegex(constrained.ConfigurationError, "source fingerprint"):
+            constrained.main(["--baseline_run_dir", str(self.fresh / "baseline"), "--train_loss_max", "10",
+                              "--device", "cpu", "--num_workers", "0", "-o", str(self.root / "reordered")])
+
+    def test_legacy_baseline_without_a_fingerprint_is_marked_unverified(self):
+        legacy = self.root / "legacy_summary"
+        shutil.copytree(self.fresh / "baseline", legacy)
+        summary = json.loads((legacy / "summary.json").read_text())
+        del summary["source_fingerprint"]
+        (legacy / "summary.json").write_text(json.dumps(summary))
+        result = self.saved("--probe_steps", "0", run_dir=legacy, name="legacy_summary_out")
+        self.assertIn("no source_fingerprint", result["metadata"]["source_identity"])
+        self.assertTrue(any(item.startswith("source identity") for item in result["metadata"]["missing"]))
+
+    def test_legacy_space_joined_command(self):
+        # Without command_argv.json the space-joined command.txt splits the path with a space.
+        legacy = self.root / "legacy_command"
+        shutil.copytree(self.fresh / "baseline", legacy)
+        (legacy / "command_argv.json").unlink()
+        with self.assertRaisesRegex(constrained.ConfigurationError, "paths with spaces"):
+            self.saved(run_dir=legacy, name="legacy_command_out")
+        text = (legacy / "command.txt").read_text()
+        (legacy / "command.txt").write_text(text.replace("fresh run", "'fresh run'"))
+        with self.assertRaisesRegex(constrained.ConfigurationError, "quotes"):
+            self.saved(run_dir=legacy, name="quoted_command_out")
+        # A legacy command without spaces still works.
+        plain = self.root / "plain_command"
+        shutil.copytree(self.fresh / "baseline", plain)
+        (plain / "command_argv.json").unlink()
+        (plain / "command.txt").write_text(text.replace(str(self.fresh), "/tmp/plain_output_folder"))
+        result = self.saved("--probe_steps", "0", run_dir=plain, name="plain_command_out")
+        self.assertEqual(result["baseline_command_source"], "command.txt")
+        self.assertEqual(self.fresh_summary["baseline_command_source"], "command_argv.json")
+
+
+def counting_partition(correct: int, total: int = 100, batch_size: int = 64):
+    """Inputs +-1 with the sign as label, except that ``total - correct`` labels are flipped."""
+    inputs = torch.where(torch.arange(total) % 2 == 0, 1.0, -1.0)[:, None]
+    labels = (inputs[:, 0] > 0).long()
+    labels[: total - correct] = 1 - labels[: total - correct]
+    return DataLoader(TensorDataset(inputs, labels), batch_size=batch_size)
+
+
+class TestExactAccuracy(unittest.TestCase):
+    def setUp(self):
+        self.model = nn.Linear(1, 2)
+        with torch.no_grad():
+            self.model.weight.copy_(torch.tensor([[-1.], [1.]]))
+            self.model.bias.zero_()
+
+    def measured(self, correct, batch_size, total=100):
+        return constrained.partition_pass(self.model, counting_partition(correct, total, batch_size),
+                                          nn.CrossEntropyLoss(), size=total, device=CPU)
+
+    def test_thresholds_are_exact_with_uneven_final_batches(self):
+        for threshold, correct in ((0.99, 99), (0.95, 95), (0.5, 50), (0.1, 10)):
+            settings = constrained.SearchSettings(train_loss_max=100., train_accuracy_min=threshold)
+            for batch_size in (64, 100, 7, 1):
+                with self.subTest(threshold=threshold, batch_size=batch_size):
+                    at = self.measured(correct, batch_size)
+                    below = self.measured(correct - 1, batch_size)
+                    self.assertEqual((at.correct, at.units), (correct, 100))
+                    self.assertTrue(constrained.is_feasible(at, at, settings, True))
+                    self.assertFalse(constrained.is_feasible(below, below, settings, True))
+
+    def test_accuracy_ranking_compares_counts(self):
+        first = constrained.Winner.at(0, None, self.measured(99, 64), self.measured(1, 64, total=3), 0.0, {})
+        second = self.measured(2, 7, total=6)  # 2/6 == 1/3 exactly: a tie, not an improvement
+        self.assertEqual(second.accuracy_fraction(), first.y_accuracy_fraction())
+        self.assertFalse(second.accuracy_fraction() < first.y_accuracy_fraction())
+
+
+class TestWeightSchedules(unittest.TestCase):
+    def test_every_scheduled_epoch_is_checked(self):
+        spike = "max(0,1-16*abs(f-0.125))"  # 1 at epoch 1 of 9, 0 at the five sample points
+        self.assertFalse(constrained.training_only_weights("1", spike, 9)[0])
+        self.assertTrue(constrained.training_only_weights("1", spike, 2)[0])  # f = 0, 1 only
+        self.assertTrue(constrained.training_only_weights("1", "0", 9)[0])
+        self.assertTrue(constrained.training_only_weights("1.0", "0*f", 9)[0])
+
+    def test_unknown_epoch_count_requires_constant_weights(self):
+        self.assertTrue(constrained.training_only_weights("1", "0", None)[0])
+        ok, reason = constrained.training_only_weights("1", "0*f", None)
+        self.assertFalse(ok)
+        self.assertIn("epoch count is unknown", reason)
+
+    def test_fresh_mode_rejects_a_time_varying_val_weight(self):
+        with self.assertRaisesRegex(constrained.ConfigurationError, "1/0"):
+            constrained.parse_args(["--dataset", "mnist", "--train_loss_max", "1", "--epochs", "9",
+                                    "--val_gradient_weight_function", "max(0,1-16*abs(f-0.125))"])
+
+
+class TestBatchLayout(unittest.TestCase):
+    def test_additive_losses_allow_any_batching(self):
+        layout = constrained.batch_layout(loss_kind="additive", eval_batch_size=7, reference_batch_size=64,
+                                          sizes={"a": 15, "b": 15})
+        self.assertEqual(layout["halves"]["a"], {"examples": 15, "batches": 3, "last_batch": 1})
+
+    def test_batch_dependent_losses_keep_the_reference_batches(self):
+        with self.assertRaisesRegex(constrained.ConfigurationError, "batch size"):
+            constrained.batch_layout(loss_kind="batch_dependent", eval_batch_size=32, reference_batch_size=64,
+                                     sizes={"a": 128, "b": 128})
+        with self.assertRaisesRegex(constrained.ConfigurationError, "zero loss"):
+            constrained.batch_layout(loss_kind="batch_dependent", eval_batch_size=64, reference_batch_size=64,
+                                     sizes={"a": 129, "b": 128})
+        with self.assertRaisesRegex(constrained.ConfigurationError, "batch size"):
+            constrained.batch_layout(loss_kind="stochastic", eval_batch_size=32, reference_batch_size=64,
+                                     sizes={"a": 128, "b": 128})
+        with patch.object(constrained.distributed, "world_size", return_value=2), \
+                self.assertRaisesRegex(constrained.ConfigurationError, "one process"):
+            constrained.batch_layout(loss_kind="batch_dependent", eval_batch_size=64, reference_batch_size=64,
+                                     sizes={"a": 128, "b": 128})
+
+
+class TestSourceFingerprint(unittest.TestCase):
+    def image_bundle(self, rows):
+        source = ConcatDataset([TensorDataset(rows[:6], torch.arange(6) % 3),
+                                TensorDataset(rows[6:], torch.arange(4) % 3)])
+        return SimpleNamespace(partition_a=Subset(source, [0, 2, 4, 6, 8]), partition_b=Subset(source, [1, 3, 5, 7, 9]))
+
+    def test_reordered_relabelled_or_replaced_examples_change_it(self):
+        rows = torch.arange(20, dtype=torch.float32).reshape(10, 2)
+        reference = bundle_source_fingerprint(self.image_bundle(rows))
+        self.assertEqual(reference, bundle_source_fingerprint(self.image_bundle(rows.clone())))
+        self.assertEqual(reference["scope"], "source")
+        self.assertNotEqual(reference["sha256"], bundle_source_fingerprint(self.image_bundle(rows.flip(0)))["sha256"])
+        changed = rows.clone()
+        changed[3, 1] += 1
+        self.assertNotEqual(reference["sha256"], bundle_source_fingerprint(self.image_bundle(changed))["sha256"])
+
+    def test_unknown_datasets_are_unsupported(self):
+        class Opaque(torch.utils.data.Dataset):
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, index):
+                return index
+
+        with self.assertRaises(UnsupportedDataset):
+            bundle_source_fingerprint(SimpleNamespace(partition_a=Opaque(), partition_b=Opaque()))
+
+
+def output_race_worker(rank, init_method, argv, result_dir):
+    """Run main on two gloo ranks; rank 1 is delayed right after the output path is chosen."""
+    os.environ.update(WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank))
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2,
+                                         timeout=timedelta(seconds=60))
+    original = constrained._resolve_output
+
+    def delayed(args):
+        output = original(args)
+        if rank == 1:
+            time.sleep(1.5)
+        return output
+
+    outcome = "ok"
+    try:
+        with patch.object(constrained, "_resolve_output", delayed), \
+             patch.object(version2, "load_dataset_bundle", return_value=toy_bundle()), \
+             patch.object(version2, "build_optimizer_and_scheduler", side_effect=optimizer_builder):
+            constrained.main(argv)
+    except constrained.ConfigurationError as error:
+        outcome = f"ConfigurationError: {error}"
+    finally:
+        Path(result_dir, f"rank{rank}.txt").write_text(outcome)
+        torch.distributed.destroy_process_group()
+
+
+class TestDistributedOutput(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.directory.name)
+        with patch.object(version2, "load_dataset_bundle", return_value=toy_bundle()), \
+             patch.object(version2, "build_optimizer_and_scheduler", side_effect=optimizer_builder):
+            constrained.main([*FAST_TRAINING, "--train_loss_max", "10", "--probe_steps", "0",
+                              "-o", str(cls.root / "single")])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def run_ranks(self, name, argv):
+        results = self.root / f"{name}_ranks"
+        results.mkdir()
+        init_method = (self.root / f"{name}_rendezvous").as_uri()
+        torch.multiprocessing.spawn(output_race_worker, args=(init_method, argv, str(results)), nprocs=2, join=True)
+        return [(results / f"rank{rank}.txt").read_text() for rank in range(2)]
+
+    def saved_argv(self, output):
+        return ["--baseline_run_dir", str(self.root / "single" / "baseline"), "--train_loss_max", "10",
+                "--probe_steps", "1", "--probe_step_rel", "0.01", "--device", "cpu", "--num_workers", "0",
+                "--no-progress", "-o", str(output)]
+
+    def test_saved_mode_new_path_with_a_delayed_rank(self):
+        output = self.root / "saved_new"
+        self.assertEqual(self.run_ranks("saved_new", self.saved_argv(output)), ["ok", "ok"])
+        summary = json.loads((output / "summary.json").read_text())
+        self.assertEqual(summary["evaluation"]["batch_layout"]["world_size"], 2)
+        self.assertEqual(summary["runs"]["a_as_train_b_as_val"]["accepted_steps"], 1)
+
+    def test_preexisting_path_fails_on_every_rank(self):
+        output = self.root / "existing"
+        output.mkdir()
+        outcomes = self.run_ranks("existing", self.saved_argv(output))
+        self.assertTrue(all(outcome.startswith("ConfigurationError") and "already exists" in outcome
+                            for outcome in outcomes), outcomes)
+
+    def test_fresh_mode_new_path_with_a_delayed_rank(self):
+        output = self.root / "fresh_new"
+        # 5 examples per rank and batch: no single-example BatchNorm batches in distributed training.
+        argv = [*FAST_TRAINING, "--batch_size", "10", "--train_loss_max", "10", "--probe_steps", "1",
+                "--probe_step_rel", "0.01", "-o", str(output)]
+        self.assertEqual(self.run_ranks("fresh_new", argv), ["ok", "ok"])
+        self.assertTrue((output / "baseline" / "final_a_as_train_b_as_val.model.pt").is_file())
+        self.assertTrue((output / "summary.json").is_file())
 
 
 if __name__ == "__main__":

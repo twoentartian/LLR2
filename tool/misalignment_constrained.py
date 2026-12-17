@@ -37,7 +37,19 @@ Output
     best_y_accuracy_<direction>.model.pt (the lowest feasible Y accuracy over all
     evaluated points, earliest on ties; both include step 0), each reloaded and
     re-evaluated, plus config.json, command.txt, split_permutation.pt and
-    summary.json. Relative flatness is not measured.
+    summary.json. Relative flatness is not measured. A direction's ``status`` is
+    ``completed`` whenever the search ran; ``stop_reason`` says how it ended
+    (``stalled``: no trial of an iteration was accepted).
+
+Checks
+    Accuracy is an exact count (correct predictions over examples, or over
+    captions for Flickr30k), so ``--train_accuracy_min 0.99`` accepts 99/100 at
+    any batch size. The baseline's 1/0 weights are checked at every scheduled
+    epoch. Its examples are checked by the ordered source fingerprint that
+    version 2 records in summary.json; older runs are reported as unverified.
+    Contrastive (Flickr30k) and diffusion losses depend on the batch layout:
+    they run on one process with version 2's evaluation batch size. Version
+    2's command_argv.json is preferred to its space-joined command.txt.
 
 Examples::
 
@@ -54,8 +66,10 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import csv
+import io
 import json
 import logging
 import math
@@ -64,6 +78,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -74,6 +89,7 @@ from tqdm.auto import tqdm
 import misalignment_measurement_2 as mm2
 from misalignment.augmentation import describe_augmentation
 from misalignment.dali_loader import close_dali_loaders, resolve_loader_backend
+from misalignment.source_fingerprint import UnsupportedDataset, bundle_source_fingerprint
 from py_src import distributed
 from py_src.model_opti_save_load import load_model_state_file, save_model_state
 from py_src.util import set_seed, setup_logging
@@ -177,11 +193,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _training_only_weights(train: str, val: str) -> bool:
-    """True if the version-2 weight expressions are 1 and 0 throughout training."""
-    train_weight = mm2._compile_gradient_weight_expression(train, name="train gradient weight")
-    val_weight = mm2._compile_gradient_weight_expression(val, name="val gradient weight")
-    return all(train_weight(f) == 1.0 and val_weight(f) == 0.0 for f in (0.0, 0.25, 0.5, 0.75, 1.0))
+def _uses_epoch_fraction(expression: str) -> bool:
+    try:
+        tree = ast.parse(str(expression).strip(), mode="eval")
+    except SyntaxError:
+        return True
+    return any(isinstance(node, ast.Name) and node.id == "f" for node in ast.walk(tree))
+
+
+def epoch_fractions(epochs: int) -> list[float]:
+    """The values of f version 2 evaluates its weight expressions at, one per epoch."""
+    return [epoch / max(1, epochs - 1) for epoch in range(epochs)]
+
+
+def training_only_weights(train: str, val: str, epochs: int | None) -> tuple[bool, str]:
+    """Whether version 2's weights are 1 (train) and 0 (val) at every scheduled epoch.
+
+    Without the epoch count only expressions that do not depend on f qualify.
+    Returns (ok, reason).
+    """
+    try:
+        train_weight = mm2._compile_gradient_weight_expression(train, name="train gradient weight")
+        val_weight = mm2._compile_gradient_weight_expression(val, name="val gradient weight")
+    except ValueError as error:
+        return False, str(error)
+    if epochs is None:
+        if _uses_epoch_fraction(train) or _uses_epoch_fraction(val):
+            return False, f"weights {train!r}/{val!r} depend on f and the epoch count is unknown"
+        fractions = [0.0]
+    else:
+        fractions = epoch_fractions(int(epochs))
+    try:
+        wrong = [f for f in fractions if not (train_weight(f) == 1.0 and val_weight(f) == 0.0)]
+    except ValueError as error:
+        return False, str(error)
+    if wrong:
+        return False, f"weights {train!r}/{val!r} are not 1/0 at f={wrong[0]:g}"
+    return True, ""
 
 
 def _validate_fresh_options(args: argparse.Namespace) -> None:
@@ -190,9 +238,11 @@ def _validate_fresh_options(args: argparse.Namespace) -> None:
     explicit = args.explicit_options
     if args.objective != "normalized_two_sided":
         raise ConfigurationError("the baseline is version 2's training-only path (--objective normalized_two_sided)")
-    if ("train_gradient_weight_function" in explicit or "val_gradient_weight_function" in explicit) and \
-            not _training_only_weights(args.train_gradient_weight_function, args.val_gradient_weight_function):
-        raise ConfigurationError("the baseline trains on X only: gradient weights must be 1 (train) and 0 (val)")
+    if "train_gradient_weight_function" in explicit or "val_gradient_weight_function" in explicit:
+        ok, reason = training_only_weights(args.train_gradient_weight_function, args.val_gradient_weight_function,
+                                           args.epochs)
+        if not ok:
+            raise ConfigurationError(f"the baseline trains on X only: gradient weights must be 1/0 ({reason})")
     model_type = args.model_type or mm2._default_model_type(args.dataset)
     if args.train_accuracy_min is not None and not _accuracy_defined_for(model_type):
         raise ConfigurationError(f"{model_type} has no accuracy; --train_accuracy_min cannot be used")
@@ -262,33 +312,72 @@ class MetadataReport:
         if self.mismatches:
             raise ConfigurationError(f"baseline run {run_dir} does not match:\n  " + "\n  ".join(self.mismatches))
 
-    def as_dict(self) -> dict[str, list[str]]:
-        return {"verified": self.verified, "missing": self.missing}
+    source_identity: str = "not checked"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"verified": self.verified, "missing": self.missing, "source_identity": self.source_identity}
 
 
-def _run_command_arguments(run_dir: Path) -> list[str]:
+SCRIPT_NAME = "misalignment_measurement_2.py"
+
+
+def run_command_arguments(run_dir: Path) -> tuple[list[str], str]:
+    """The version-2 arguments of a run, and where they were read from.
+
+    command_argv.json (written since this script exists) keeps every argument
+    intact. Older runs only have command.txt, which version 2 joined with
+    spaces and without quoting: it is split on whitespace, and a command with
+    quote or backslash characters is refused as ambiguous.
+    """
+    structured = run_dir / "command_argv.json"
+    if structured.is_file():
+        argv = [str(token) for token in json.loads(structured.read_text(encoding="utf-8"))["argv"]]
+        if not argv or not argv[0].endswith(SCRIPT_NAME):
+            raise ConfigurationError(f"{structured} does not run {SCRIPT_NAME}")
+        return argv[1:], structured.name
     path = run_dir / "command.txt"
     if not path.is_file():
         raise ConfigurationError(f"{path} is missing; the baseline cannot be reproduced")
-    tokens = shlex.split(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8").strip()
+    if any(character in text for character in "'\"\\"):
+        raise ConfigurationError(f"{path} contains quotes or backslashes; version 2 wrote it space-joined and "
+                                 "unquoted, so its arguments cannot be recovered unambiguously")
+    tokens = text.split()
     for index, token in enumerate(tokens):
-        if token.endswith("misalignment_measurement_2.py"):
-            return tokens[index + 1:]
-    raise ConfigurationError(f"{path} does not run misalignment_measurement_2.py")
+        if token.endswith(SCRIPT_NAME):
+            return tokens[index + 1:], path.name
+    raise ConfigurationError(f"{path} does not run {SCRIPT_NAME}")
+
+
+def _parse_run_arguments(run_dir: Path) -> tuple[argparse.Namespace, str]:
+    arguments, source = run_command_arguments(run_dir)
+    errors = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(errors):
+            return mm2.parse_args(arguments), source
+    except SystemExit:
+        hint = " (version 2's space-joined command.txt splits paths with spaces)" if source == "command.txt" else ""
+        message = errors.getvalue().strip().splitlines()
+        raise ConfigurationError(f"cannot parse the command in {run_dir / source}{hint}: "
+                                 f"{message[-1] if message else 'invalid arguments'}") from None
 
 
 def _comparable(key: str, value: Any) -> Any:
     if key == "augmentation" and value is not None:
         return mm2._parse_augmentation(value)
     if key in WEIGHT_OPTIONS and isinstance(value, str):
-        weight = mm2._compile_gradient_weight_expression(value, name=key)
-        return tuple(weight(f) for f in (0.0, 0.25, 0.5, 0.75, 1.0))
+        if not _uses_epoch_fraction(value):
+            return mm2._compile_gradient_weight_expression(value, name=key)(0.0)
+        return value.replace(" ", "")
     return value
 
 
 def effective_run_args(run_dir: Path, args: argparse.Namespace, summary: dict[str, Any]) -> argparse.Namespace:
     """The baseline run's options, with this invocation's runtime and search options."""
-    run_args = mm2.parse_args(_run_command_arguments(run_dir))
+    run_args, command_source = _parse_run_arguments(run_dir)
+    run_args.command_source = command_source
+    # The evaluation batch size version 2 measured with, before any override here.
+    run_args.reference_eval_batch_size = run_args.eval_batch_size
     conflicts = []
     for key, value in args.explicit_options.items():
         if key in CONSTRAINED_OPTIONS.values():
@@ -323,17 +412,50 @@ def verify_run(run_dir: Path, run_args: argparse.Namespace, summary: dict[str, A
     saved = torch.load(run_dir / "split_permutation.pt", weights_only=True)
     report.check("split_permutation.pt", torch.equal(saved.cpu(), bundle.permutation.cpu()),
                  "the reconstructed split differs from split_permutation.pt")
-    report.check("command: training-only weights 1/0",
-                 run_args.objective == "normalized_two_sided" and _training_only_weights(
-                     run_args.train_gradient_weight_function, run_args.val_gradient_weight_function),
-                 f"objective {run_args.objective!r}, weights {run_args.train_gradient_weight_function!r}/"
-                 f"{run_args.val_gradient_weight_function!r}")
+    epochs = run_args.epochs
+    if epochs is None:
+        recorded = [run.get("epochs") for run in (_lookup(summary, "runs") or {}).values() if isinstance(run, dict)]
+        epochs = next((value for value in recorded if value is not None), None)
+    ok, reason = training_only_weights(run_args.train_gradient_weight_function,
+                                       run_args.val_gradient_weight_function, epochs)
+    if run_args.objective != "normalized_two_sided":
+        ok, reason = False, f"objective {run_args.objective!r}"
+    report.check("command: training-only weights 1/0 at every epoch", ok, reason)
+    verify_source(summary, bundle, report)
     report.compare("summary: dataset", _lookup(summary, "dataset"), bundle.dataset_name)
     report.compare("summary: dataset_type", _lookup(summary, "dataset_type"), bundle.dataset_type_name)
     report.compare("summary: split_seed", _lookup(summary, "split_seed"), run_args.split_seed)
     report.compare("summary: source_examples", _lookup(summary, "source_examples"), bundle.source_examples)
     report.compare("summary: half_examples", _lookup(summary, "half_examples"), len(bundle.partition_a))
     report.compare("summary: permutation_file", _lookup(summary, "permutation_file"), "split_permutation.pt")
+
+
+def verify_source(summary: dict[str, Any], bundle, report: MetadataReport) -> None:
+    """Compare the ordered source fingerprint; record why identity is unverified otherwise."""
+    recorded = _lookup(summary, "source_fingerprint")
+    unsupported = ""
+    try:
+        actual = bundle_source_fingerprint(bundle)
+    except UnsupportedDataset as error:
+        actual, unsupported = None, str(error)
+    if recorded is _MISSING or recorded is None:
+        report.source_identity = "unverified: the baseline summary has no source_fingerprint (older version 2)"
+    elif actual is None:
+        report.source_identity = f"unverified: no fingerprint for dataset type {unsupported}"
+    elif recorded.get("version") != actual["version"]:
+        report.source_identity = (f"unverified: fingerprint version {recorded.get('version')} "
+                                  f"(this script: {actual['version']})")
+    elif recorded.get("sha256") == actual["sha256"]:
+        report.source_identity = "verified"
+        report.verified.append("source fingerprint")
+        return
+    else:
+        report.mismatches.append(f"source fingerprint: the examples differ from the run's (recorded "
+                                 f"{recorded.get('sha256', '')[:12]}..., now {actual['sha256'][:12]}...); "
+                                 "same positions, different or reordered data")
+        report.source_identity = "mismatch"
+        return
+    report.missing.append("source identity (" + report.source_identity + ")")
 
 
 def verify_direction(direction: str, run_args, summary: dict[str, Any] | None, bundle, criterion,
@@ -355,9 +477,13 @@ def verify_direction(direction: str, run_args, summary: dict[str, Any] | None, b
     report.compare(prefix + "model_preset", _lookup(run, "model_preset"), bundle.model_preset)
     report.compare(prefix + "objective_mode", _lookup(run, "objective_mode"), "normalized_two_sided")
     weights = _lookup(run, "gradient_weight_functions")
-    report.check(prefix + "gradient_weight_functions",
-                 None if weights is _MISSING else _training_only_weights(str(weights["train"]), str(weights["val"])),
-                 f"weights {weights}")
+    epochs = _lookup(run, "epochs")
+    if weights is _MISSING:
+        report.check(prefix + "gradient_weight_functions", None)
+    else:
+        ok, reason = training_only_weights(str(weights["train"]), str(weights["val"]),
+                                           None if epochs is _MISSING else epochs)
+        report.check(prefix + "gradient_weight_functions", ok, reason)
     augmentation = mm2._parse_augmentation(run_args.augmentation)
     report.compare(prefix + "augmentation", _lookup(run, "augmentation"), augmentation)
     report.compare(prefix + "augmentation_config", _lookup(run, "augmentation_config"),
@@ -380,6 +506,13 @@ class PassResult:
     accuracy: float | None
     examples: int
     gradients: list[torch.Tensor] | None = None
+    # Accuracy as an exact count: correct predictions over the task's units
+    # (examples, or captions for Flickr30k). None without accuracy.
+    correct: int | None = None
+    units: int | None = None
+
+    def accuracy_fraction(self) -> Fraction | None:
+        return None if self.correct is None or not self.units else Fraction(self.correct, self.units)
 
 
 def _batch_count(batch: Any, modular: bool) -> int:
@@ -412,7 +545,8 @@ def partition_pass(model: nn.Module, loader: Iterable, criterion: nn.Module, *, 
         raise NotImplementedError("diffusion losses need a single process (fixed per-example draws)")
     model.eval()
     gradients = [torch.zeros_like(parameter) for parameter in parameters] if parameters is not None else None
-    totals = torch.zeros(3, dtype=torch.float64, device=device)
+    loss_total = torch.zeros(1, dtype=torch.float64, device=device)
+    counts = torch.zeros(3, dtype=torch.int64, device=device)  # correct, units, examples
     grad_mode = torch.enable_grad() if parameters is not None else torch.no_grad()
     with torch.random.fork_rng(devices=_cuda_devices(device)), grad_mode, \
             torch.autocast(device_type=device.type, enabled=False):
@@ -427,27 +561,33 @@ def partition_pass(model: nn.Module, loader: Iterable, criterion: nn.Module, *, 
             batch = mm2._move_batch(raw_batch, device)
             if diffusion:
                 loss = mm2._diffusion_example_losses(model, batch[0], generator).mean()
-                accuracy = torch.zeros((), device=loss.device)
+                correct, units = None, 0
             else:
-                loss, accuracy = mm2._loss_and_accuracy(model, batch, criterion, modular=modular,
-                                                        eq_position=eq_position)
+                loss, correct, units = mm2._loss_and_correct(model, batch, criterion, modular=modular,
+                                                             eq_position=eq_position)
             count = _batch_count(batch, modular)
             if gradients is not None:
                 for total, gradient in zip(gradients, torch.autograd.grad(loss, parameters, allow_unused=True),
                                            strict=True):
                     if gradient is not None:
                         total.add_(gradient.detach(), alpha=count / size)
-            totals[0] += loss.detach().double() * count
-            totals[1] += accuracy.detach().double() * count
-            totals[2] += count
+            loss_total += loss.detach().double() * count
+            if correct is not None:
+                counts[0] += correct.detach()
+            counts[1] += units
+            counts[2] += count
     if gradients is not None:
         distributed.reduce_gradients(gradients, average=False)
-    distributed.sum_tensor(totals)
-    loss_sum, accuracy_sum, count = totals.cpu().tolist()
-    if int(count) != size:
-        raise RuntimeError(f"a pass must visit every example once: expected {size}, got {int(count)}")
-    return PassResult(loss=loss_sum / count, accuracy=accuracy_sum / count if accuracy_defined else None,
-                      examples=int(count), gradients=gradients)
+    distributed.sum_tensor(loss_total)
+    distributed.sum_tensor(counts)
+    correct_sum, unit_sum, count = (int(value) for value in counts.cpu().tolist())
+    if count != size:
+        raise RuntimeError(f"a pass must visit every example once: expected {size}, got {count}")
+    has_accuracy = accuracy_defined and unit_sum > 0
+    return PassResult(loss=float(loss_total.item()) / count,
+                      accuracy=correct_sum / unit_sum if has_accuracy else None, examples=count,
+                      gradients=gradients, correct=correct_sum if has_accuracy else None,
+                      units=unit_sum if has_accuracy else None)
 
 
 @torch.no_grad()
@@ -505,8 +645,21 @@ class Winner:
     y_loss: float
     x_accuracy: float | None
     y_accuracy: float | None
+    x_correct: int | None
+    y_correct: int | None
+    x_units: int | None
+    y_units: int | None
     distance_from_start: float
     state: dict[str, torch.Tensor] = field(repr=False)
+
+    @classmethod
+    def at(cls, iteration: int, trial: int | None, x: "PassResult", y: "PassResult", distance: float,
+           state: dict[str, torch.Tensor]) -> "Winner":
+        return cls(iteration, trial, x.loss, y.loss, x.accuracy, y.accuracy, x.correct, y.correct, x.units,
+                   y.units, distance, state)
+
+    def y_accuracy_fraction(self) -> Fraction | None:
+        return None if self.y_correct is None else Fraction(self.y_correct, self.y_units)
 
     def metrics(self) -> dict[str, Any]:
         return {key: value for key, value in asdict(self).items() if key != "state"}
@@ -526,17 +679,27 @@ class SearchResult:
     max_gradient_loss_difference: float = 0.0
 
 
+def accuracy_threshold(value: float) -> Fraction:
+    """The decimal the user wrote (0.99 means 99/100 exactly, not the nearest double)."""
+    return Fraction(repr(float(value)))
+
+
 def is_feasible(x: PassResult, y: PassResult, settings: SearchSettings, accuracy_defined: bool) -> bool:
-    values = [x.loss, y.loss] + ([x.accuracy, y.accuracy] if accuracy_defined else [])
-    if not all(value is not None and math.isfinite(value) for value in values):
+    if not (math.isfinite(x.loss) and math.isfinite(y.loss)):
+        return False
+    if accuracy_defined and (x.correct is None or y.correct is None):
         return False
     if x.loss > settings.train_loss_max:
         return False
-    return settings.train_accuracy_min is None or x.accuracy >= settings.train_accuracy_min
+    if settings.train_accuracy_min is None:
+        return True
+    # Exact: correct / units >= threshold, compared as rationals.
+    return x.accuracy_fraction() >= accuracy_threshold(settings.train_accuracy_min)
 
 
 def _metrics(x: PassResult, y: PassResult) -> dict[str, Any]:
-    return {"x_loss": x.loss, "y_loss": y.loss, "x_accuracy": x.accuracy, "y_accuracy": y.accuracy}
+    return {"x_loss": x.loss, "y_loss": y.loss, "x_accuracy": x.accuracy, "y_accuracy": y.accuracy,
+            "x_correct": x.correct, "y_correct": y.correct, "x_units": x.units, "y_units": y.units}
 
 
 def _agree(value):
@@ -592,7 +755,7 @@ def run_search(model: nn.Module, x: Partition, y: Partition, criterion: nn.Modul
         emit({"iteration": 0, "event": "stop", "stop_reason": "baseline_infeasible"})
         return SearchResult(status="baseline_infeasible", stop_reason="baseline_infeasible", baseline=baseline)
 
-    step0 = Winner(0, None, current_x.loss, current_y.loss, current_x.accuracy, current_y.accuracy, 0.0, snapshot())
+    step0 = Winner.at(0, None, current_x, current_y, 0.0, snapshot())
     result = SearchResult(status="completed", stop_reason="probe_steps_completed", baseline=baseline,
                           best_y_loss=step0, best_y_accuracy=step0 if accuracy_defined else None)
     stop_reason = None
@@ -653,13 +816,13 @@ def run_search(model: nn.Module, x: Partition, y: Partition, criterion: nn.Modul
                         "x_loss=%.6g y_loss=%.6g x_acc=%s y_acc=%s distance=%.4g", label, iteration, trial, step,
                         step_norm, coefficient, feasible, accept, candidate_x.loss, candidate_y.loss,
                         candidate_x.accuracy, candidate_y.accuracy, distance)
-            if feasible and accuracy_defined and candidate_y.accuracy < result.best_y_accuracy.y_accuracy:
-                result.best_y_accuracy = Winner(iteration, trial, candidate_x.loss, candidate_y.loss,
-                                                candidate_x.accuracy, candidate_y.accuracy, distance, snapshot())
+            # Strict comparisons keep the earliest point on ties; accuracy compares exact counts.
+            if feasible and accuracy_defined and \
+                    candidate_y.accuracy_fraction() < result.best_y_accuracy.y_accuracy_fraction():
+                result.best_y_accuracy = Winner.at(iteration, trial, candidate_x, candidate_y, distance, snapshot())
             if accept:
                 if candidate_y.loss > result.best_y_loss.y_loss:
-                    result.best_y_loss = Winner(iteration, trial, candidate_x.loss, candidate_y.loss,
-                                                candidate_x.accuracy, candidate_y.accuracy, distance, snapshot())
+                    result.best_y_loss = Winner.at(iteration, trial, candidate_x, candidate_y, distance, snapshot())
                 with torch.no_grad():
                     torch._foreach_copy_(accepted, restorable)
                 current_x, current_y = candidate_x, candidate_y
@@ -686,6 +849,7 @@ def run_search(model: nn.Module, x: Partition, y: Partition, criterion: nn.Modul
 
 TRAJECTORY_FIELDS = [
     "iteration", "trial", "event", "accepted", "feasible", "x_loss", "y_loss", "x_accuracy", "y_accuracy",
+    "x_correct", "y_correct", "x_units", "y_units",
     "y_loss_change", "gradient_x_norm", "gradient_y_norm", "gradient_cosine", "gradient_pass_x_loss",
     "gradient_pass_y_loss", "slack", "step_size", "step_norm", "projection_coefficient", "distance_from_start",
     "stop_reason", "seconds",
@@ -751,11 +915,85 @@ def _verify_winner(path: Path, winner: Winner, model: nn.Module, x: Partition, y
             "metrics_match": matches, "tolerance": RELOAD_TOLERANCE}
 
 
+def _fingerprint_or_none(bundle) -> dict[str, Any] | None:
+    try:
+        return bundle_source_fingerprint(bundle)
+    except UnsupportedDataset:
+        return None
+
+
 def _resolve_output(args) -> Path:
     output = Path(args.output_folder_name) if args.output_folder_name else Path(
         f"misalignment_constrained_{datetime.now(timezone.utc).strftime('%Y-%m-%d_%H-%M-%S_%f')}")
     output = (output if output.is_absolute() else Path.cwd() / output).resolve()
     return Path(distributed.broadcast_object(str(output)))
+
+
+def _validate_and_create(output: Path, run_dir: Path | None) -> None:
+    if run_dir is not None:
+        if not run_dir.is_dir():
+            raise ConfigurationError(f"baseline run {run_dir} does not exist")
+        if output == run_dir or run_dir in output.parents:
+            raise ConfigurationError("the output folder must lie outside the read-only baseline run")
+        if not (run_dir / "split_permutation.pt").is_file():
+            raise ConfigurationError(f"{run_dir / 'split_permutation.pt'} is missing")
+        if not any((run_dir / name).is_file() for name in ("command_argv.json", "command.txt")):
+            raise ConfigurationError(f"{run_dir} has neither command_argv.json nor command.txt")
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise ConfigurationError(f"output folder {output} already exists") from None
+    except OSError as error:
+        raise ConfigurationError(f"cannot create the output folder {output}: {error}") from None
+
+
+def create_output(output: Path, run_dir: Path | None) -> None:
+    """The main rank validates and creates the output folder; every rank gets the same outcome.
+
+    Checking on each rank would race with the main rank's mkdir: a slower rank
+    would find the new folder and abort alone.
+    """
+    error = None
+    if distributed.is_main():
+        try:
+            _validate_and_create(output, run_dir)
+        except ConfigurationError as failure:
+            error = str(failure)
+    error = distributed.broadcast_object(error)
+    if error is not None:
+        raise ConfigurationError(error)
+
+
+def batch_layout(*, loss_kind: str, eval_batch_size: int, reference_batch_size: int,
+                 sizes: dict[str, int]) -> dict[str, Any]:
+    """Check and describe how each half is cut into batches.
+
+    An additive loss is the same for any batching. A contrastive loss (in-batch
+    negatives) and the diffusion loss (draws taken batch by batch) depend on
+    the batch layout, so they must use version 2's evaluation batches on one
+    process; a contrastive batch of a single example has zero loss.
+    """
+    world = distributed.world_size()
+    if loss_kind != "additive":
+        if world > 1:
+            raise ConfigurationError(f"the {loss_kind} loss depends on the batch layout; sharding over {world} "
+                                     "processes would change it. Run on one process")
+        if eval_batch_size != reference_batch_size:
+            raise ConfigurationError(f"the {loss_kind} loss depends on the batch size: use the baseline's "
+                                     f"evaluation batch size {reference_batch_size}, not {eval_batch_size}")
+    halves = {}
+    for side, size in sizes.items():
+        last = size % eval_batch_size or eval_batch_size
+        if loss_kind == "batch_dependent" and min(eval_batch_size, last) < 2:
+            raise ConfigurationError(f"half {side}: a contrastive batch of one example has zero loss "
+                                     f"({size} examples in batches of {eval_batch_size}); choose another batch size")
+        halves[side] = {"examples": size, "batches": math.ceil(size / eval_batch_size), "last_batch": last}
+    return {
+        "loss": loss_kind, "batch_size": eval_batch_size, "reference_batch_size": reference_batch_size,
+        "world_size": world, "halves": halves,
+        "grouping": ("fixed partition order, consecutive batches" if world == 1 else
+                     f"each rank takes positions rank, rank+{world}, ... in batches of {eval_batch_size // world}"),
+    }
 
 
 def _run_fresh_baseline(args, output: Path) -> Path:
@@ -797,26 +1035,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     if not distributed.is_main():
         logger.setLevel(logging.WARNING)
     output = _resolve_output(args)
-    if output.exists():
-        raise ConfigurationError(f"output folder {output} already exists")
-    if args.baseline_run_dir is None:
+    run_dir = None if args.baseline_run_dir is None else Path(args.baseline_run_dir).expanduser().resolve()
+    create_output(output, run_dir)
+    if run_dir is None:
         mode = "fresh_baseline"
-        if distributed.is_main():
-            output.mkdir(parents=True)
         run_dir = _run_fresh_baseline(args, output)
     else:
         mode = "saved_baseline"
-        run_dir = Path(args.baseline_run_dir).expanduser().resolve()
-        if not run_dir.is_dir():
-            raise ConfigurationError(f"baseline run {run_dir} does not exist")
-        if output == run_dir or run_dir in output.parents:
-            raise ConfigurationError("the output folder must lie outside the read-only baseline run")
-        for required in ("command.txt", "split_permutation.pt"):
-            if not (run_dir / required).is_file():
-                raise ConfigurationError(f"{run_dir / required} is missing")
-        if distributed.is_main():
-            output.mkdir(parents=True)
-    distributed.barrier()
 
     summary_path = run_dir / "summary.json"
     run_summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else None
@@ -856,6 +1081,16 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     else:
         batch_size = int(getattr(bundle.ml_setup, "default_batch_size", 64) or 64)
     eval_batch_size = run_args.eval_batch_size or batch_size
+    reference_batch_size = run_args.reference_eval_batch_size or batch_size
+    if not accuracy_defined:
+        loss_kind = "stochastic"
+    elif type(criterion).__name__ == "ContrastiveLoss":
+        loss_kind = "batch_dependent"
+    else:
+        loss_kind = "additive"
+    layout = batch_layout(loss_kind=loss_kind, eval_batch_size=eval_batch_size,
+                          reference_batch_size=reference_batch_size,
+                          sizes={"a": len(bundle.partition_a), "b": len(bundle.partition_b)})
     eval_workers = run_args.num_workers if run_args.eval_num_workers is None else run_args.eval_num_workers
     loader_backend = resolve_loader_backend(run_args.dataset, run_args.loader_backend)
     clean = describe_augmentation(run_args.dataset, 0)
@@ -875,6 +1110,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     if distributed.is_main():
         (output / "command.txt").write_text(shlex.join([sys.executable, *sys.argv]), encoding="utf-8")
+        (output / "command_argv.json").write_text(json.dumps({"executable": sys.executable, "argv": sys.argv},
+                                                             indent=2), encoding="utf-8")
         torch.save(bundle.permutation, output / "split_permutation.pt")
         config = {"arguments": {key: value for key, value in vars(args).items() if key != "explicit_options"},
                   "explicit_options": sorted(args.explicit_options),
@@ -945,6 +1182,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "split_seed": run_args.split_seed,
         "random_seed": run_args.random_seed,
         "permutation_file": "split_permutation.pt",
+        "source_fingerprint": _fingerprint_or_none(bundle),
+        "baseline_command_source": run_args.command_source,
         "excluded_source_indices": bundle.excluded_indices.tolist(),
         "constraints": {"train_loss_max": args.train_loss_max, "train_accuracy_min": args.train_accuracy_min,
                         "accuracy_defined": accuracy_defined},
@@ -952,7 +1191,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                    "max_backtracks": args.max_backtracks, "slack_share": SLACK_SHARE,
                    "step_size": "probe_step_rel * max(||theta_start||, 1e-12), halved per backtrack"},
         "evaluation": {"precision": "fp32", "model_mode": "eval", "batch_size": eval_batch_size,
-                       "order": "fixed partition order", "augmentation_config": clean,
+                       "batch_layout": layout, "order": "fixed partition order", "augmentation_config": clean,
                        "loader_backend": loader_backend, "world_size": distributed.world_size(),
                        "diffusion_seed": mm2.DIFFUSION_EVAL_SEED if not accuracy_defined else None,
                        "rng_seed_per_pass": PASS_RNG_SEED, "deterministic_cudnn": True, "tf32": False},

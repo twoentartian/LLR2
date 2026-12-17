@@ -108,6 +108,7 @@ from misalignment.token_norms import TokenNormMonitor, TokenNormRecorder
 from misalignment.gradient_geometry import GRADIENT_GEOMETRY_FIELDS, GradientGeometryAccumulator
 from misalignment.gradient_combination import NormalizedGradientCombiner, combine_normalized_gradient_tensors
 from misalignment.batch_norm import BatchNormFreezer, batch_norm_running_buffers
+from misalignment.source_fingerprint import bundle_source_fingerprint
 from misalignment.dali_loader import (
     DaliImageNetLoader, close_dali_loaders, loader_runtime_info, resolve_loader_backend,
 )
@@ -619,7 +620,7 @@ def _move_batch(batch: Any, device: torch.device) -> Any:
     raise TypeError(f"unsupported batch type: {type(batch).__name__}")
 
 
-def _clip_loss_and_accuracy(model: nn.Module, batch: Any, criterion: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+def _clip_loss_and_correct(model: nn.Module, batch: Any, criterion: nn.Module) -> tuple[torch.Tensor, torch.Tensor, int]:
     """NanoCLIP symmetric contrastive loss and in-batch text-to-image accuracy.
 
     The loss is the preset ``ContrastiveLoss`` averaged over the five
@@ -638,18 +639,28 @@ def _clip_loss_and_accuracy(model: nn.Module, batch: Any, criterion: nn.Module) 
     loss, _ = criterion(image_embedding, text_embedding if caption_count > 1 else text_embedding[:, 0])
     similarity = torch.einsum("id,tcd->cti", image_embedding, text_embedding)  # (caption, text, image)
     labels = torch.arange(count, device=similarity.device)
-    accuracy = (similarity.argmax(dim=-1) == labels).float().mean()
-    return loss, accuracy
+    correct = (similarity.argmax(dim=-1) == labels).sum()
+    return loss, correct, caption_count * count
 
 
-def _loss_and_accuracy(
+def _clip_loss_and_accuracy(model: nn.Module, batch: Any, criterion: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    loss, correct, units = _clip_loss_and_correct(model, batch, criterion)
+    return loss, correct.float() / units
+
+
+def _loss_and_correct(
     model: nn.Module,
     batch: Any,
     criterion: nn.Module,
     *,
     modular: bool,
     eq_position: int | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None, int]:
+    """Mean loss, the integer number of correct predictions and the units they are counted over.
+
+    The unit is an example (classification, modular equation) or a caption
+    (Flickr30k, five per image). Diffusion models have no accuracy: ``None, 0``.
+    """
     if modular:
         text = batch["text"]
         target = batch["target"]
@@ -661,23 +672,34 @@ def _loss_and_accuracy(
         logits = logits[..., eq_position + 1 :]
         target = target[..., eq_position + 1 :]
         loss = F.cross_entropy(logits, target, reduction="mean")
-        accuracy = (logits.argmax(dim=-2) == target).all(dim=-1).float().mean()
-        return loss, accuracy
-
+        correct = (logits.argmax(dim=-2) == target).all(dim=-1).sum()
+        return loss, correct, int(target.shape[0])
     if _is_diffusion_model(model):
-        # Training: the preset forward draws a random timestep and noise.
-        # A diffusion model has no accuracy; the misalignment is the loss gap.
-        loss = model(batch[0])
-        return loss, torch.full((), float("nan"), device=loss.device)
+        return model(batch[0]), None, 0
     # Matched by name: importing NanoCLIP's loss pulls in faiss and lightning.
     if type(criterion).__name__ == "ContrastiveLoss":
-        return _clip_loss_and_accuracy(model, batch, criterion)
+        return _clip_loss_and_correct(model, batch, criterion)
     inputs, target = batch[0], batch[1]
     output = model(inputs)
     logits = output[0] if isinstance(output, (tuple, list)) else output
     loss = criterion(logits, target)
-    accuracy = (logits.argmax(dim=1) == target).float().mean()
-    return loss, accuracy
+    return loss, (logits.argmax(dim=1) == target).sum(), int(target.shape[0])
+
+
+def _loss_and_accuracy(
+    model: nn.Module,
+    batch: Any,
+    criterion: nn.Module,
+    *,
+    modular: bool,
+    eq_position: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean loss and accuracy (NaN for diffusion: the preset forward draws a random timestep and noise)."""
+    loss, correct, units = _loss_and_correct(model, batch, criterion, modular=modular, eq_position=eq_position)
+    if correct is None:
+        return loss, torch.full((), float("nan"), device=loss.device)
+    # Equal to the float mean of the 0/1 matches: the sum of 0/1 values is exact.
+    return loss, correct.float() / units
 
 
 @torch.no_grad()
@@ -1988,6 +2010,14 @@ class _DeviceCachedLoader:
         return len(self.batches)
 
 
+def _source_fingerprint_or_none(bundle) -> dict[str, Any] | None:
+    try:
+        return bundle_source_fingerprint(bundle)
+    except Exception as error:  # a diagnostic; never fail a finished run over it
+        logger.warning("source fingerprint unavailable: %s: %s", type(error).__name__, error)
+        return None
+
+
 def _write_json(path: str, payload: dict[str, Any]) -> None:
     if not distributed.is_main():
         return
@@ -2898,6 +2928,8 @@ def main(argv: list[str] | None = None) -> None:
     if distributed.is_main():
         output_folder.mkdir(parents=True, exist_ok=False)
         (output_folder / "command.txt").write_text(" ".join([sys.executable, *sys.argv]), encoding="utf-8")
+        # command.txt is space-joined for reading; this keeps arguments with spaces intact.
+        _write_json(str(output_folder / "command_argv.json"), {"executable": sys.executable, "argv": list(sys.argv)})
         torch.save(bundle.permutation, output_folder / "split_permutation.pt")
     distributed.barrier()
     initial_state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
@@ -2966,6 +2998,7 @@ def main(argv: list[str] | None = None) -> None:
         "split_seed": args.split_seed,
         "random_seed": args.random_seed,
         "permutation_file": "split_permutation.pt",
+        "source_fingerprint": _source_fingerprint_or_none(bundle),
         "loader_backend": loader_backend,
         "freeze_bn_on_ascent": bool(args.freeze_bn_on_ascent and args.objective == "normalized_two_sided"
                                     and batch_norm_running_buffers(model)),

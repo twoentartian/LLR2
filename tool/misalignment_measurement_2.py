@@ -1423,6 +1423,7 @@ def train_normalized_two_sided(
     eval_last_10_percent: bool = False,
     gradient_accumulate_every: int = 1,
     freeze_bn_on_ascent: bool = True,
+    stop_train_accuracy: float | None = None,
 ) -> list[dict[str, float]]:
     """Run the normalized train-descent/val-ascent update from initialization.
 
@@ -1435,6 +1436,10 @@ def train_normalized_two_sided(
     at one parameter state before the per-tensor normalization, so each
     update sees the gradient of the full effective batch. A shorter final
     group in an epoch is applied as its own update.
+
+    With ``stop_train_accuracy`` training ends after the first evaluated epoch
+    whose train-half accuracy is at least that value; that epoch's metrics are
+    the final ones. The learning-rate schedule still spans ``epochs``.
     """
     if epochs <= 0:
         raise ValueError("epochs must be positive")
@@ -1615,7 +1620,9 @@ def train_normalized_two_sided(
             eval_val_seconds = time.perf_counter() - eval_start
         else:
             current_a = current_b = LossMetrics(loss=float("nan"), accuracy=float("nan"), examples=0)
-        if epoch == epochs - 1 and final_metrics_callback is not None:
+        stop_now = (stop_train_accuracy is not None and evaluated
+                    and current_a.accuracy >= stop_train_accuracy)
+        if (epoch == epochs - 1 or stop_now) and final_metrics_callback is not None:
             final_metrics_callback(current_a, current_b)
         mean_loss = 0.5 * (current_a.loss + current_b.loss)
         absolute_gap = abs(current_a.loss - current_b.loss)
@@ -1664,7 +1671,7 @@ def train_normalized_two_sided(
             for stats in gradient_stats:
                 geometry_rows.append({"epoch": float(epoch), **stats})
             _write_csv_rows(gradient_geometry_csv_path, geometry_rows, geometry_fields)
-        if epoch % max(1, report_interval) == 0 or epoch == epochs - 1:
+        if epoch % max(1, report_interval) == 0 or epoch == epochs - 1 or stop_now:
             if not evaluated:
                 logger.info("epoch %d/%d: eval skipped lr=%.6g train_w=%.6g val_w=%.6g%s",
                             epoch, epochs, optimizer.param_groups[0]["lr"], train_gradient_weight,
@@ -1687,6 +1694,10 @@ def train_normalized_two_sided(
                 val_gradient_weight,
                 tokenizer_log,
             )
+        if stop_now:
+            logger.info("stopping after epoch %d/%d: train_acc=%.6g >= stop_train_accuracy=%.6g",
+                        epoch, epochs, current_a.accuracy, stop_train_accuracy)
+            break
     return rows
 
 
@@ -2175,6 +2186,10 @@ def build_parser(description: str = "Measure symmetric train/validation misalign
     parser.add_argument("--clip_pretrained", action="store_true",
                         help="flickr30k/NanoCLIP only: start from the pretrained DINOv2-S/14 and MiniLM-L6 "
                              "encoders instead of a random initialization (default: random)")
+    parser.add_argument("--stop_train_accuracy", "--stop-train-accuracy", type=float, default=None,
+                        help="normalized_two_sided only: stop a direction after the first epoch whose "
+                             "train-half accuracy reaches this value (e.g. 0.999); the LR schedule still "
+                             "spans --epochs. Requires every-epoch evaluation")
     parser.add_argument("--eval_last_10_percent", "--eval-last-10-percent", action="store_true",
                         help="only run epoch-end train/val evaluation in the final ceil(epochs/10) epochs; "
                              "symmetric-objective baseline evaluations required for updates are retained")
@@ -2448,6 +2463,7 @@ def _run_direction(
                 eval_last_10_percent=getattr(args, "eval_last_10_percent", False),
                 gradient_accumulate_every=getattr(args, "gradient_accumulate_every", 1),
                 freeze_bn_on_ascent=getattr(args, "freeze_bn_on_ascent", True),
+                stop_train_accuracy=getattr(args, "stop_train_accuracy", None),
             )
         else:
             rows = train_symmetric_objective(
@@ -2511,7 +2527,7 @@ def _run_direction(
                         list(flatness_rows[0].keys()) if flatness_rows else [])
         gap_checkpoints = _measure_gap_checkpoint_union(
             tracker=gap_tracker, model=model, direction_name=direction_name,
-            final_epoch=epochs - 1, final_checkpoint_path=final_model_path,
+            final_epoch=len(rows) - 1, final_checkpoint_path=final_model_path,
             final_result=final_flatness_result, measure_model=measure_current_model,
         )
     else:
@@ -2582,6 +2598,9 @@ def _run_direction(
         },
         "batch_size": batch_size,
         "epochs": epochs,
+        "stop_train_accuracy": getattr(args, "stop_train_accuracy", None),
+        "epochs_run": len(rows),
+        "stopped_early": len(rows) < epochs,
         "epoch_evaluation": {
             "policy": "last_10_percent" if getattr(args, "eval_last_10_percent", False) else "every_epoch",
             "first_epoch": _epoch_evaluation_start(epochs, getattr(args, "eval_last_10_percent", False)),
@@ -2773,6 +2792,13 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("--stochastic_depth_prob must be in [0, 1)")
     if args.epochs is not None and args.epochs <= 0:
         raise ValueError("--epochs must be positive")
+    if getattr(args, "stop_train_accuracy", None) is not None:
+        if not 0.0 < args.stop_train_accuracy <= 1.0:
+            raise ValueError("--stop_train_accuracy must be in (0, 1]")
+        if args.objective != "normalized_two_sided":
+            raise ValueError("--stop_train_accuracy requires --objective normalized_two_sided")
+        if getattr(args, "eval_last_10_percent", False):
+            raise ValueError("--stop_train_accuracy needs every-epoch evaluation; drop --eval_last_10_percent")
     if args.num_workers < 0:
         raise ValueError("--num_workers must be non-negative")
     if args.eval_batch_size is not None and args.eval_batch_size <= 0:

@@ -7,6 +7,13 @@ partition B as ``val``.  The default optimizer update normalizes the train and
 val gradients independently per parameter tensor, combines train descent with
 val ascent, and rescales the result to the norm of the train gradient.
 
+``--initial_model_dir RUN`` starts each direction from ``RUN``'s final model
+(same split). With ``--train_loss_control`` the train/val weights are not
+fixed functions of the epoch but a feedback controller: before every update
+``w_val`` moves by ``-gain * (smoothed batch train loss - target)/target``,
+so the train loss is held at the starting model's train-half loss while the
+val loss is pushed up.
+
 The raw ``L_A - L_B`` and previous exchange-symmetric objective remain
 available with ``--objective difference`` and
 ``--objective mean_relative_gap``.  The relative-flatness report is computed
@@ -316,10 +323,26 @@ def _load_modular_bundle(args, model_type: str) -> DatasetBundle:
     ]
     tokenizer = loaded[0].tokenizer
     data = torch.cat([item.data for item in loaded], dim=0)
-    permutation, excluded = _split_indices(data.shape[0], seed=args.split_seed, odd_size_policy=args.odd_size_policy)
-    midpoint = data.shape[0] // 2
-    data_a = ArithmeticDataset(str(dataset_path), data[permutation[:midpoint]], modulus, True, tokenizer=tokenizer)
-    data_b = ArithmeticDataset(str(dataset_path), data[permutation[midpoint:2 * midpoint]], modulus, False, tokenizer=tokenizer)
+    if getattr(args, "modular_split", "random") == "files":
+        # Keep the dataset's own split: A = train.txt, B = val.txt, in file order.
+        if [path.name for path in files] != ["train.txt", "val.txt"]:
+            raise ValueError(f"--modular_split files needs exactly train.txt and val.txt in {dataset_path}, "
+                             f"found {[path.name for path in files]}")
+        count_a = int(loaded[0].data.shape[0])
+        permutation = torch.arange(data.shape[0])
+        excluded = torch.empty(0, dtype=torch.long)
+        data_a = ArithmeticDataset(str(dataset_path), data[:count_a], modulus, True, tokenizer=tokenizer)
+        data_b = ArithmeticDataset(str(dataset_path), data[count_a:], modulus, False, tokenizer=tokenizer)
+        logger.info("modular split from files: A = train.txt (%d), B = val.txt (%d)",
+                    count_a, data.shape[0] - count_a)
+    else:
+        permutation, excluded = _split_indices(data.shape[0], seed=args.split_seed,
+                                               odd_size_policy=args.odd_size_policy)
+        midpoint = data.shape[0] // 2
+        data_a = ArithmeticDataset(str(dataset_path), data[permutation[:midpoint]], modulus, True,
+                                   tokenizer=tokenizer)
+        data_b = ArithmeticDataset(str(dataset_path), data[permutation[midpoint:2 * midpoint]], modulus, False,
+                                   tokenizer=tokenizer)
     custom_setup = DatasetSetup(DatasetType.arithmetic_addition, data_a, data_b)
     ml_setup = arithmetic_addition_grokking(override_dataset=custom_setup)
     if any(value is not None for value in (args.m_nlayer, args.m_n_heads, args.m_d_model, args.m_context_len, args.m_pos_encoding)):
@@ -345,6 +368,14 @@ def _load_modular_bundle(args, model_type: str) -> DatasetBundle:
         modular=True,
         eq_position=eq_position,
     )
+
+
+def disable_dropout(model: nn.Module) -> int:
+    """Set ``p = 0`` in every torch.nn dropout layer; returns how many there were."""
+    layers = [module for module in model.modules() if isinstance(module, nn.modules.dropout._DropoutNd)]
+    for module in layers:
+        module.p = 0.0
+    return len(layers)
 
 
 def set_convnext_stochastic_depth(model: nn.Module, probability: float) -> None:
@@ -1389,6 +1420,96 @@ def _compile_gradient_weight_expression(expression: str, *, name: str) -> Callab
     return weight
 
 
+class TrainLossController:
+    """Feedback control of the train/val gradient weights toward a target train loss.
+
+    The weights are ``w_train = 1 - w_val``. Before every optimizer update the
+    batch train loss ``l`` of that update (measured at the current parameters)
+    updates an exponential moving average ``s <- smoothing * s + (1 - smoothing) * l``
+    (``s`` starts at the first ``l``), and ``w_val`` moves linearly by
+    ``-gain * (s - target) / target``, clipped to [``min_val_weight``,
+    ``max_val_weight``]: a smoothed train loss above the target shifts weight to
+    train descent, below it to val ascent.
+    """
+
+    def __init__(self, target: float, *, gain: float, initial_val_weight: float, smoothing: float = 0.9,
+                 min_val_weight: float = 0.0, max_val_weight: float = 1.0) -> None:
+        if not (math.isfinite(target) and target > 0.0):
+            raise ValueError(f"train-loss control needs a positive finite target, got {target!r}")
+        if not (math.isfinite(gain) and gain > 0.0):
+            raise ValueError("train-loss control gain must be positive")
+        if not 0.0 <= smoothing < 1.0:
+            raise ValueError("train-loss control smoothing must be in [0, 1)")
+        if not 0.0 <= min_val_weight <= initial_val_weight <= max_val_weight <= 1.0:
+            raise ValueError("train-loss control needs 0 <= min <= initial val weight <= max <= 1")
+        self.target = float(target)
+        self.gain = float(gain)
+        self.smoothing = float(smoothing)
+        self.min_val_weight = float(min_val_weight)
+        self.max_val_weight = float(max_val_weight)
+        self.val_weight = float(initial_val_weight)
+        self.smoothed_loss = float("nan")
+        self.last_loss = float("nan")
+
+    def weights(self) -> tuple[float, float]:
+        return 1.0 - self.val_weight, self.val_weight
+
+    def observe(self, loss: float) -> None:
+        """Adjust the weights after measuring the batch train loss ``loss``."""
+        self.last_loss = float(loss)
+        if not math.isfinite(loss):
+            # Non-finite loss: fall back to train descent only.
+            self.val_weight = self.min_val_weight
+            return
+        if math.isfinite(self.smoothed_loss):
+            self.smoothed_loss = self.smoothing * self.smoothed_loss + (1.0 - self.smoothing) * float(loss)
+        else:
+            self.smoothed_loss = float(loss)
+        step = self.gain * (self.smoothed_loss - self.target) / self.target
+        self.val_weight = min(self.max_val_weight, max(self.min_val_weight, self.val_weight - step))
+
+    def describe(self) -> dict[str, float]:
+        return {"target_train_loss": self.target, "gain": self.gain, "smoothing": self.smoothing,
+                "final_train_weight": 1.0 - self.val_weight, "final_val_weight": self.val_weight,
+                "final_smoothed_train_loss": self.smoothed_loss}
+
+
+@torch.no_grad()
+def training_mode_loss(model: nn.Module, loader: Iterable, criterion: nn.Module, *, device: torch.device,
+                       modular: bool, eq_position: int | None, amp_enabled: bool = False,
+                       amp_dtype: torch.dtype | None = None) -> float:
+    """Sample-weighted mean batch loss over ``loader`` as the training forwards compute it.
+
+    Train mode (dropout on) and the training autocast, so it is comparable to the
+    batch losses a TrainLossController sees. Random-number state and BatchNorm
+    running statistics are restored afterwards.
+    """
+    autocast_context = (
+        torch.autocast(device_type=device.type, dtype=amp_dtype)
+        if amp_enabled and device.type == "cuda" and amp_dtype is not None
+        else contextlib.nullcontext()
+    )
+    devices = [device] if device.type == "cuda" else []
+    total = torch.zeros((), dtype=torch.float64, device=device)
+    count = 0
+    was_training = model.training
+    model.train()
+    try:
+        with torch.random.fork_rng(devices=devices), BatchNormFreezer(model).frozen():
+            for raw in loader:
+                batch = _move_batch(raw, device)
+                with autocast_context:
+                    loss, _ = _loss_and_accuracy(model, batch, criterion, modular=modular, eq_position=eq_position)
+                examples = int(batch["text"].shape[0] if modular else batch[0].shape[0])
+                total += loss.detach().to(torch.float64) * examples
+                count += examples
+    finally:
+        model.train(was_training)
+    if count == 0:
+        raise ValueError("training-mode loss needs a non-empty loader")
+    return float(total.item()) / count
+
+
 def train_normalized_two_sided(
     model: nn.Module,
     loader_a: DataLoader,
@@ -1424,8 +1545,13 @@ def train_normalized_two_sided(
     gradient_accumulate_every: int = 1,
     freeze_bn_on_ascent: bool = True,
     stop_train_accuracy: float | None = None,
+    loss_controller: TrainLossController | None = None,
 ) -> list[dict[str, float]]:
     """Run the normalized train-descent/val-ascent update from initialization.
+
+    With ``loss_controller`` the weight functions are ignored: every update takes
+    its weights from the controller after it has seen that update's batch train
+    loss, and the CSV reports the epoch means of the weights used.
 
     With ``freeze_bn_on_ascent`` the BatchNorm running statistics are restored
     after each val forward, so they follow the train half only; the weights
@@ -1488,8 +1614,12 @@ def train_normalized_two_sided(
         _set_loader_epoch(loader_a, epoch)
         _set_loader_epoch(loader_b, epoch)
         progress = epoch / max(1, epochs - 1)
-        train_gradient_weight = train_weight_function(progress)
-        val_gradient_weight = val_weight_function(progress)
+        if loss_controller is None:
+            train_gradient_weight = train_weight_function(progress)
+            val_gradient_weight = val_weight_function(progress)
+        else:
+            train_gradient_weight, val_gradient_weight = loss_controller.weights()
+        controlled_weight_sums = [0.0, 0.0]
         # Update immediately after every paired mini-batch.  Both gradients
         # are evaluated before the step, so they refer to the same parameter
         # state; the next pair then sees the updated model and optimizer state.
@@ -1508,6 +1638,8 @@ def train_normalized_two_sided(
         training_loss_totals = torch.zeros(2, dtype=torch.float64, device=device)
         train_loss_total, val_loss_total = training_loss_totals.unbind()
         training_example_counts = [0, 0]
+        group_loss_start = None
+        group_train_examples = 0
         training_start = time.perf_counter()
         for raw_a, raw_b in _paired_epoch_progress(
             loader_a, loader_b, epoch=epoch, epochs=epochs,
@@ -1515,6 +1647,9 @@ def train_normalized_two_sided(
         ):
             distributed.broadcast_model(model, buffers_only=True)
             batch_a = _move_batch(raw_a, device)
+            if loss_controller is not None and group_loss_start is None:
+                group_loss_start = train_loss_total.clone()
+                group_train_examples = 0
             train_gradients = _compute_batch_gradients(
                 model, batch_a, criterion, device=device, modular=modular,
                 eq_position=eq_position, parameters=parameters,
@@ -1523,7 +1658,8 @@ def train_normalized_two_sided(
             )
             count_a = int(batch_a["text"].shape[0] if modular else batch_a[0].shape[0])
             training_example_counts[0] += count_a
-            if val_gradient_weight == 0.0:
+            group_train_examples += count_a
+            if val_gradient_weight == 0.0 and loss_controller is None:
                 # Avoid an unnecessary validation forward/backward pass.  In
                 # particular, this keeps train-only runs from consuming extra
                 # dropout RNG values and makes them a faithful train baseline.
@@ -1571,6 +1707,14 @@ def train_normalized_two_sided(
                 val_gradients = [torch.zeros_like(gradient) for gradient in train_gradients]
             else:
                 distributed.reduce_gradients(val_gradients)
+            if loss_controller is not None:
+                # The batch train loss of this update, at the parameters its
+                # gradients were taken at (one host sync per update).
+                loss_controller.observe(float((train_loss_total - group_loss_start).item()) / group_train_examples)
+                group_loss_start = None
+                train_gradient_weight, val_gradient_weight = loss_controller.weights()
+                controlled_weight_sums[0] += train_gradient_weight
+                controlled_weight_sums[1] += val_gradient_weight
             if gradient_combiner is None:
                 combined_gradients, batch_stats = _combine_normalized_train_val_gradients(
                     model, train_gradients, val_gradients, parameters=parameters,
@@ -1592,6 +1736,9 @@ def train_normalized_two_sided(
             # geometry observed over the optimizer updates in this epoch.
             geometry_accumulator.update(batch_stats)
 
+        if loss_controller is not None and updates:
+            train_gradient_weight = controlled_weight_sums[0] / updates
+            val_gradient_weight = controlled_weight_sums[1] / updates
         gradient_stats = geometry_accumulator.averages()
         for stats in gradient_stats:
             stats["train_gradient_weight"] = train_gradient_weight
@@ -2190,6 +2337,33 @@ def build_parser(description: str = "Measure symmetric train/validation misalign
                         help="normalized_two_sided only: stop a direction after the first epoch whose "
                              "train-half accuracy reaches this value (e.g. 0.999); the LR schedule still "
                              "spans --epochs. Requires every-epoch evaluation")
+    parser.add_argument("--initial_model_dir", default=None,
+                        help="start each direction from final_<direction>.model.pt of this finished version-2 "
+                             "run instead of a fresh initialization; its split_permutation.pt must equal this "
+                             "run's split")
+    parser.add_argument("--initial_model", default=None,
+                        help="start every direction from this model file (save_model_state format) instead of a "
+                             "fresh initialization; unlike --initial_model_dir the split is not checked, so use "
+                             "it with the split the model was trained on (e.g. --modular_split files)")
+    parser.add_argument("--modular_split", choices=["random", "files"], default="random",
+                        help="modular only: random (default) pools the files and splits them with --split_seed; "
+                             "files keeps the dataset's own split, A = train.txt and B = val.txt (sizes may "
+                             "differ; split_permutation.pt is then the identity over train.txt + val.txt)")
+    parser.add_argument("--no_dropout", action="store_true",
+                        help="set p=0 in every torch.nn dropout layer for training (e.g. a second phase from a "
+                             "model trained with dropout, so training-mode and evaluation losses agree)")
+    parser.add_argument("--train_loss_control", action="store_true",
+                        help="normalized_two_sided with --initial_model_dir only: replace the weight functions by "
+                             "feedback control that holds the smoothed batch train loss at the starting model's "
+                             "train-half loss while ascending the val loss")
+    parser.add_argument("--loss_control_gain", type=float, default=0.5,
+                        help="--train_loss_control: change of the val weight per update per unit relative error "
+                             "of the smoothed train loss")
+    parser.add_argument("--loss_control_smoothing", type=float, default=0.9,
+                        help="--train_loss_control: factor of the exponential moving average of the batch train "
+                             "loss (0 = no smoothing)")
+    parser.add_argument("--loss_control_initial_val_weight", type=float, default=0.5,
+                        help="--train_loss_control: val weight of the first update (train weight is 1 minus it)")
     parser.add_argument("--eval_last_10_percent", "--eval-last-10-percent", action="store_true",
                         help="only run epoch-end train/val evaluation in the final ceil(epochs/10) epochs; "
                              "symmetric-objective baseline evaluations required for updates are retained")
@@ -2298,6 +2472,38 @@ def build_parser(description: str = "Measure symmetric train/validation misalign
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return build_parser().parse_args(argv)
+
+
+def _load_initial_models(run_dir: Path, directions: list[str], bundle: DatasetBundle, model: nn.Module,
+                         model_type_name: str) -> dict[str, dict[str, torch.Tensor]]:
+    """Final models of a finished version-2 run, checked against this run's split and model."""
+    permutation_path = run_dir / "split_permutation.pt"
+    if not permutation_path.is_file():
+        raise ValueError(f"--initial_model_dir {run_dir} has no split_permutation.pt")
+    previous = torch.load(permutation_path, map_location="cpu", weights_only=True)
+    if not torch.equal(torch.as_tensor(previous), torch.as_tensor(bundle.permutation).cpu()):
+        raise ValueError(f"--initial_model_dir {run_dir} used a different split; give the same data and split_seed")
+    states = {}
+    for direction in directions:
+        path = run_dir / f"final_{direction}.model.pt"
+        if not path.is_file():
+            raise ValueError(f"--initial_model_dir {run_dir} has no {path.name}")
+        states[direction] = _load_model_file(path, model, model_type_name)
+        logger.info("direction %s starts from %s", direction, path)
+    return states
+
+
+def _load_model_file(path: Path, model: nn.Module, model_type_name: str) -> dict[str, torch.Tensor]:
+    """A saved model state, checked against this run's model type and architecture."""
+    if not path.is_file():
+        raise ValueError(f"initial model {path} does not exist")
+    state, saved_model, _ = load_model_state_file(str(path), map_location="cpu")
+    if saved_model is not None and saved_model != model_type_name:
+        raise ValueError(f"{path} is a {saved_model} model, this run builds {model_type_name}")
+    reference = model.state_dict()
+    if set(state) != set(reference) or any(state[k].shape != reference[k].shape for k in reference):
+        raise ValueError(f"{path} does not match this run's model architecture")
+    return {name: value.detach().cpu().clone() for name, value in state.items()}
 
 
 def _run_direction(
@@ -2426,6 +2632,30 @@ def _run_direction(
         nonlocal final_metrics
         final_metrics = (train, val)
 
+    loss_controller = None
+    loss_control_start = None
+    if getattr(args, "train_loss_control", False):
+        # Target: the starting model's train-half loss, measured as the epoch evaluations are.
+        loss_control_start = evaluate_partition(
+            runtime_model, eval_train_loader if eval_train_loader is not None else train_loader, criterion,
+            device=device, modular=bundle.modular, eq_position=bundle.eq_position, precision=eval_precision,
+            progress_enabled=getattr(args, "progress", None), progress_label=f"{direction_name} control target",
+        )
+        # The controller sees training-mode batch losses (dropout, training autocast), so the target is the
+        # starting model's loss measured that way; the evaluation-mode loss above is reported alongside.
+        loss_control_target = training_mode_loss(
+            runtime_model, train_loader, criterion, device=device, modular=bundle.modular,
+            eq_position=bundle.eq_position, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+        )
+        loss_controller = TrainLossController(
+            loss_control_target, gain=args.loss_control_gain,
+            initial_val_weight=args.loss_control_initial_val_weight, smoothing=args.loss_control_smoothing,
+        )
+        logger.info("train-loss control, direction=%s: target training-mode train loss %.6g (evaluation loss %.6g, "
+                    "train acc %.6g), gain %.6g, smoothing %.6g, initial weights train/val %.6g/%.6g", direction_name,
+                    loss_control_target, loss_control_start.loss, loss_control_start.accuracy, args.loss_control_gain, args.loss_control_smoothing,
+                    *loss_controller.weights())
+
     try:
         if args.objective == "normalized_two_sided":
             combine_compile = getattr(args, "compile_gradient_combination", None)
@@ -2464,6 +2694,7 @@ def _run_direction(
                 gradient_accumulate_every=getattr(args, "gradient_accumulate_every", 1),
                 freeze_bn_on_ascent=getattr(args, "freeze_bn_on_ascent", True),
                 stop_train_accuracy=getattr(args, "stop_train_accuracy", None),
+                loss_controller=loss_controller,
             )
         else:
             rows = train_symmetric_objective(
@@ -2609,6 +2840,17 @@ def _run_direction(
             "gap_checkpoint_scope": "evaluated_epochs_only",
         },
         "objective_mode": args.objective,
+        "initial_model": (str(Path(args.initial_model_dir) / f"final_{direction_name}.model.pt")
+                          if getattr(args, "initial_model_dir", None) else getattr(args, "initial_model", None)),
+        "train_loss_control": (None if loss_controller is None else {
+            **loss_controller.describe(),
+            "initial_val_weight": args.loss_control_initial_val_weight,
+            "start": asdict(loss_control_start),
+            "target_measurement": "starting model's sample-weighted mean batch train loss over the training half "
+                                  "in train mode (dropout on) with the training autocast, as the controller sees it",
+            "weights": "w_train = 1 - w_val; before every update s = EMA(batch train loss, smoothing) and "
+                       "w_val -= gain*(s - target)/target, clipped to [0, 1]; CSV weights are epoch means",
+        }),
         "gradient_weight_functions": {
             "train": args.train_gradient_weight_function,
             "val": args.val_gradient_weight_function,
@@ -2799,6 +3041,24 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError("--stop_train_accuracy requires --objective normalized_two_sided")
         if getattr(args, "eval_last_10_percent", False):
             raise ValueError("--stop_train_accuracy needs every-epoch evaluation; drop --eval_last_10_percent")
+    if getattr(args, "initial_model_dir", None) and getattr(args, "initial_model", None):
+        raise ValueError("give --initial_model_dir or --initial_model, not both")
+    if getattr(args, "modular_split", "random") != "random" and args.dataset != "modular":
+        raise ValueError("--modular_split applies to --dataset modular only")
+    if getattr(args, "train_loss_control", False):
+        if args.objective != "normalized_two_sided":
+            raise ValueError("--train_loss_control requires --objective normalized_two_sided")
+        if not (getattr(args, "initial_model_dir", None) or getattr(args, "initial_model", None)):
+            raise ValueError("--train_loss_control requires --initial_model_dir or --initial_model "
+                             "(the target is its train loss)")
+        if distributed.enabled():
+            raise ValueError("--train_loss_control runs on one process (the controller reads the local batch loss)")
+        if not (math.isfinite(args.loss_control_gain) and args.loss_control_gain > 0.0):
+            raise ValueError("--loss_control_gain must be positive")
+        if not 0.0 <= args.loss_control_initial_val_weight <= 1.0:
+            raise ValueError("--loss_control_initial_val_weight must be in [0, 1]")
+        if not 0.0 <= args.loss_control_smoothing < 1.0:
+            raise ValueError("--loss_control_smoothing must be in [0, 1)")
     if args.num_workers < 0:
         raise ValueError("--num_workers must be non-negative")
     if args.eval_batch_size is not None and args.eval_batch_size <= 0:
@@ -2844,6 +3104,11 @@ def main(argv: list[str] | None = None) -> None:
 
     bundle = load_dataset_bundle(args)
     model = bundle.ml_setup.model.to(device)
+    dropout_layers_disabled = disable_dropout(model) if getattr(args, "no_dropout", False) else None
+    if dropout_layers_disabled is not None:
+        logger.info("--no_dropout: set p=0 in %d dropout layers", dropout_layers_disabled)
+        if dropout_layers_disabled == 0:
+            logger.warning("--no_dropout: the model has no torch.nn dropout layers")
     distributed.broadcast_model(model)
     criterion = _resolve_criterion(bundle.ml_setup.criterion, args.label_smoothing)
     logger.info("criterion = %s(label_smoothing=%s)", type(criterion).__name__,
@@ -3012,8 +3277,17 @@ def main(argv: list[str] | None = None) -> None:
         )
         if args.directions in ("both", spec[0])
     )
+    initial_states = {name: initial_state for name, *_ in run_specs}
+    if getattr(args, "initial_model_dir", None):
+        initial_states = _load_initial_models(Path(args.initial_model_dir), [spec[0] for spec in run_specs],
+                                              bundle, model, model_type_name)
+    elif getattr(args, "initial_model", None):
+        state = _load_model_file(Path(args.initial_model), model, model_type_name)
+        initial_states = {name: state for name, *_ in run_specs}
+        logger.info("every direction starts from %s (split not checked)", args.initial_model)
     runs = {}
     for direction_name, train_partition_name, val_partition_name, train_loader, val_loader in run_specs:
+        initial_state = initial_states[direction_name]
         runs[direction_name] = _run_direction(
             direction_name=direction_name,
             train_partition_name=train_partition_name,
@@ -3051,6 +3325,9 @@ def main(argv: list[str] | None = None) -> None:
         "split_seed": args.split_seed,
         "random_seed": args.random_seed,
         "permutation_file": "split_permutation.pt",
+        "modular_split": getattr(args, "modular_split", "random") if bundle.modular else None,
+        "no_dropout": bool(getattr(args, "no_dropout", False)),
+        "dropout_layers_disabled": dropout_layers_disabled,
         "source_fingerprint": _source_fingerprint_or_none(bundle),
         "loader_backend": loader_backend,
         "freeze_bn_on_ascent": bool(args.freeze_bn_on_ascent and args.objective == "normalized_two_sided"
